@@ -1323,11 +1323,18 @@ def handle_tool_call(tool_name: str, arguments: Dict[str, Any]) -> Any:
 
     elif tool_name == "edius_export_timeline_xml":
         from packages.core_edius.edius_adapter import edius_adapter
-        return edius_adapter.export_plan_to_edius_xml(
+        res = edius_adapter.export_plan_to_edius_xml(
             plan=arguments.get("plan", {}),
             output_xml_path=arguments.get("output_xml_path", ""),
             audio_file_path=arguments.get("audio_file_path")
         )
+        if res.get("success") and edius_adapter.is_running():
+            bridge = edius_adapter.send_to_running_edius(
+                [res["xml_path"]],
+                [res["edl_path"]] if res.get("edl_path") else None,
+            )
+            res["bridge"] = bridge
+        return res
 
     else:
         raise ValueError(f"Unknown tool: '{tool_name}'")

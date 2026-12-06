@@ -651,7 +651,7 @@ function check_license(PDO $pdo, string $key, string $machineId, bool $bind, str
     }
     if ($lic['plan_type'] === 'free') {
         json_out(['success' => false, 'free_plan' => true,
-            'error' => 'This is a free trial record, not a paid license. The free plan works without a key - just register in the app.'], 403);
+            'error' => 'This is a free trial record, not a paid license. The free plan works without a key - just install the app.'], 403);
     }
     if ($lic['status'] !== 'active') {
         json_out(['success' => false, 'error' => 'This license is ' . $lic['status'] . '. Contact support.'], 403);
@@ -1009,7 +1009,9 @@ if (str_starts_with($PATH, '/api/v1/')) {
         if ($limit <= 0) {
             json_out(['success' => false, 'limit' => 0, 'left' => 0, 'error' => 'The free plan is paused. Please choose a plan.'], 403);
         }
-        // Check or upsert user registration (mandatory for Free Trial across Mobile, Mac & Windows)
+        // Desktop (Mac / Windows): the free trial starts right after install, no registration needed.
+        // The mobile app asks for name / WhatsApp / email on its own screen before its trial. When a profile
+        // is sent with the claim it is saved, but it is never required here.
         $prof = is_array($b['user_profile'] ?? null) ? $b['user_profile'] : [];
         $pName = trim((string)($prof['name'] ?? $b['name'] ?? ''));
         $pEmail = strtolower(trim((string)($prof['email'] ?? $b['email'] ?? '')));
@@ -1019,16 +1021,6 @@ if (str_starts_with($PATH, '/api/v1/')) {
 
         if ($pName !== '' && strlen($pPhone) >= 10 && filter_var($pEmail, FILTER_VALIDATE_EMAIL)) {
             upsert_trial_user($pdo, $pName, $pEmail, $pPhone, $pStudio, $mid, $pPlatform);
-        } else {
-            $chk = $pdo->prepare('SELECT id FROM users WHERE machine_id = ? AND phone != \'\' AND email != \'\' LIMIT 1');
-            $chk->execute([$mid]);
-            if (!$chk->fetchColumn()) {
-                json_out([
-                    'success' => false,
-                    'needs_registration' => true,
-                    'error' => 'Free Trial (2 Edits / Day) ke liye My Profile me apna Name, WhatsApp Number aur Email register karna zaroori hai.',
-                ], 403);
-            }
         }
 
         // Many made-up computer ids from one connection are capped too

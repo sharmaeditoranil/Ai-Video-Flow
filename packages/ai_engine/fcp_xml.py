@@ -20,7 +20,8 @@ def _rate(parent: ET.Element, fps: int) -> None:
 
 
 def _pathurl(path: str) -> str:
-    return "file://localhost/" + os.path.abspath(path).replace("\\", "/").lstrip("/")
+    norm = os.path.abspath(path).replace("\\", "/").lstrip("/")
+    return "file://localhost/" + urllib.parse.quote(norm, safe="/:")
 
 
 def _url_path(url: str) -> str:
@@ -115,16 +116,52 @@ def describe_files(root: ET.Element) -> None:
                 ref = item.find("file")
                 if ref is not None and ref.get("id") in silent:
                     track.remove(item)
+    max_out_by_fid: Dict[str, int] = {}
+    video_fids = set()
+    for video in root.iter("video"):
+        for item in video.findall(".//clipitem"):
+            ref = item.find("file")
+            if ref is not None and ref.get("id"):
+                fid = ref.get("id")
+                video_fids.add(fid)
+                try:
+                    out_v = int((item.findtext("out") or "0").strip())
+                    dur_v = int((item.findtext("duration") or "0").strip())
+                    max_out_by_fid[fid] = max(max_out_by_fid.get(fid, 0), out_v, dur_v)
+                except ValueError:
+                    pass
+    for audio in root.iter("audio"):
+        for item in audio.findall(".//clipitem"):
+            ref = item.find("file")
+            if ref is not None and ref.get("id"):
+                fid = ref.get("id")
+                try:
+                    out_v = int((item.findtext("out") or "0").strip())
+                    dur_v = int((item.findtext("duration") or "0").strip())
+                    max_out_by_fid[fid] = max(max_out_by_fid.get(fid, 0), out_v, dur_v)
+                except ValueError:
+                    pass
+
     for f in root.iter("file"):
         url = f.findtext("pathurl")
         if not url or f.find("media") is not None:
             continue
+        fid = f.get("id") or ""
         info = media_info(_url_path(url))
         fps = int((f.findtext("rate/timebase") or "").strip() or round(info["fps"]) or 25)
-        if f.find("duration") is None:
-            ET.SubElement(f, "duration").text = str(max(1, int(round(info["duration"] * fps))))
+        min_dur = max(1, int(round(info["duration"] * fps)), max_out_by_fid.get(fid, 1))
+        dur_el = f.find("duration")
+        if dur_el is None:
+            ET.SubElement(f, "duration").text = str(min_dur)
+        else:
+            try:
+                if int((dur_el.text or "0").strip()) < min_dur:
+                    dur_el.text = str(min_dur)
+            except ValueError:
+                dur_el.text = str(min_dur)
         media = ET.SubElement(f, "media")
-        if info["video"]:
+        has_video = bool(info["video"]) or (fid in video_fids)
+        if has_video:
             sc = ET.SubElement(ET.SubElement(media, "video"), "samplecharacteristics")
             _rate(sc, fps)
             ET.SubElement(sc, "width").text = str(info["width"])
@@ -132,7 +169,7 @@ def describe_files(root: ET.Element) -> None:
             ET.SubElement(sc, "anamorphic").text = "FALSE"
             ET.SubElement(sc, "pixelaspectratio").text = "square"
             ET.SubElement(sc, "fielddominance").text = "none"
-        if info["audio"] or not info["video"]:
+        if info["audio"] or not has_video:
             audio = ET.SubElement(media, "audio")
             sc = ET.SubElement(audio, "samplecharacteristics")
             ET.SubElement(sc, "depth").text = "16"

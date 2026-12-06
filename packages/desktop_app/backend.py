@@ -50,7 +50,7 @@ PSD_EXTS = {".psd", ".psb"}
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp", ".webp", ".svg"} | PSD_EXTS
 STILL_EXTS = IMAGE_EXTS
 OUTPUT_DIR = os.path.join(os.path.expanduser("~"), "AI-Video-Flow-Output")
-APP_VERSION = "1.1.22"  # launcher only reuses an already-running server with the same version
+APP_VERSION = "1.1.23"  # launcher only reuses an already-running server with the same version
 
 SESSION_TOKEN = os.environ.get("AVF_SESSION_TOKEN", "")
 ALLOWED_HOSTS: set = set()
@@ -604,10 +604,11 @@ def _export_plans(job_id: str, plans: Dict[str, Dict[str, Any]], target_nle: str
             else:
                 _log(job_id, f"  Premiere Pro: {opened.get('error')} The XML files are in {os.path.dirname(created_premiere[0])}.", "warning")
 
-    # Grass Valley EDIUS: FCP XML
+    # Grass Valley EDIUS: FCP XML + CMX 3600 EDL + Live Dongle-Safe Auto-Import
     created_edius = []
+    created_edius_edls = []
     if target_nle in ("edius", "both"):
-        _log(job_id, "Generating EDIUS-compatible FCP XML sequences...", "info")
+        _log(job_id, "Generating EDIUS-compatible FCP XML & EDL sequences (Standard + Dongle safe)...", "info")
         edius_dir = os.path.join(OUTPUT_DIR, "edius_timelines")
         os.makedirs(edius_dir, exist_ok=True)
         for p_key, p in plans.items():
@@ -619,8 +620,23 @@ def _export_plans(job_id: str, plans: Dict[str, Dict[str, Any]], target_nle: str
             )
             if res.get("success"):
                 created_edius.append(xml_out)
+                if res.get("edl_path"):
+                    created_edius_edls.append(res["edl_path"])
                 _add_voiceover_xml(job_id, p, xml_out)
-                _log(job_id, f"  🟡 EDIUS timeline: {os.path.basename(xml_out)} ({res.get('clip_count', 0)} clips)", "info")
+                _log(job_id, f"  🟡 EDIUS timeline: {os.path.basename(xml_out)} ({res.get('clip_count', 0)} clips · {res.get('fps', 25):g} fps)", "info")
+        if created_edius:
+            _save_last_edius(created_edius, created_edius_edls, project_name)
+            if target_nle == "edius" or edius_adapter.is_running():
+                _log(job_id, "Detecting EDIUS Dongle & Active Project and opening timeline directly in EDIUS…", "info")
+                sent = edius_adapter.send_to_running_edius(
+                    created_edius, created_edius_edls,
+                    auto_launch=(target_nle == "edius"),
+                    on_wait=lambda msg: _log(job_id, "  " + msg, "info"),
+                )
+                if sent.get("sent"):
+                    _log(job_id, f"  🚀 {sent['message']}", "info")
+                elif sent.get("message"):
+                    _log(job_id, f"  🟡 EDIUS: {sent['message']}", "warning" if sent.get("needs_admin") else "info")
 
     _progress(job_id, 100)
     summary = []
@@ -629,18 +645,32 @@ def _export_plans(job_id: str, plans: Dict[str, Dict[str, Any]], target_nle: str
     if created_premiere:
         summary.append(f"{len(created_premiere)} XMLs in Adobe Premiere Pro")
     if created_edius:
-        summary.append(f"{len(created_edius)} XMLs for Grass Valley EDIUS")
+        summary.append(f"{len(created_edius)} XML/EDLs for Grass Valley EDIUS")
     _log(job_id, f"Done! Created {' & '.join(summary)}." if summary else "Analysis complete. Plan file is ready.", "info")
-    return {"timelines_created": created_resolve, "premiere_xmls": created_premiere, "edius_xmls": created_edius, "plans": plans}
+    return {"timelines_created": created_resolve, "premiere_xmls": created_premiere, "edius_xmls": created_edius, "edius_edls": created_edius_edls, "plans": plans}
 
 
 LAST_PREMIERE = "last_premiere.json"
+LAST_EDIUS = "last_edius.json"
 
 
 def _save_last_premiere(xmls: List[str], project_name: str) -> None:
     try:
         with open(os.path.join(OUTPUT_DIR, LAST_PREMIERE), "w", encoding="utf-8") as f:
             json.dump({"xmls": xmls, "project_name": project_name}, f)
+    except OSError:
+        pass
+
+
+def _save_last_edius(xmls: List[str], edls: List[str], project_name: str) -> None:
+    try:
+        with open(os.path.join(OUTPUT_DIR, LAST_EDIUS), "w", encoding="utf-8") as f:
+            json.dump({
+                "xmls": xmls,
+                "edls": edls,
+                "edius_dir": os.path.dirname(xmls[0]) if xmls else os.path.join(OUTPUT_DIR, "edius_timelines"),
+                "project_name": project_name,
+            }, f)
     except OSError:
         pass
 
@@ -653,6 +683,46 @@ def send_to_premiere() -> Dict[str, Any]:
     except (OSError, ValueError):
         return {"success": False, "error": "No Premiere Pro timelines yet. Build timelines with Premiere Pro selected first."}
     return premiere_adapter.open_timelines(last.get("xmls") or [], project_name=last.get("project_name") or "AI_Video_Flow")
+
+
+def send_to_edius(prefer_edl: bool = False) -> Dict[str, Any]:
+    """'Send again': sends the last exported EDIUS XML/EDL directly into any open EDIUS window (normal or ANY dongle)."""
+    xmls: List[str] = []
+    edls: List[str] = []
+    try:
+        with open(os.path.join(OUTPUT_DIR, LAST_EDIUS), encoding="utf-8") as f:
+            last = json.load(f)
+            xmls = [p for p in (last.get("xmls") or []) if os.path.isfile(p)]
+            edls = [p for p in (last.get("edls") or []) if os.path.isfile(p)]
+    except (OSError, ValueError):
+        pass
+
+    if not xmls:
+        import glob
+        plans_found = glob.glob(os.path.join(OUTPUT_DIR, "*_plan_*.json"))
+        if not plans_found:
+            return {"success": False, "error": "Koi EDIUS timeline nahi mili. Pehle EDIUS select karke 'Build timelines' chalayein."}
+        plans_found.sort(key=os.path.getmtime, reverse=True)
+        with open(plans_found[0], "r", encoding="utf-8") as f:
+            pdata = json.load(f)
+        edius_dir = os.path.join(OUTPUT_DIR, "edius_timelines")
+        os.makedirs(edius_dir, exist_ok=True)
+        for pk, pv in pdata.get("plans", {}).items():
+            sname = pv.get("sequence_name") or f"EDIUS_{pk}"
+            xout = os.path.join(edius_dir, f"{sname}_EDIUS.xml")
+            r = edius_adapter.export_plan_to_edius_xml(
+                plan=pv, output_xml_path=xout, audio_file_path=pdata.get("audio"),
+                sequence_name=sname, aspect_ratio=pv.get("aspect_ratio", "16:9"),
+                broll_clips=pv.get("broll_clips"),
+            )
+            if r.get("success"):
+                xmls.append(xout)
+                if r.get("edl_path"):
+                    edls.append(r["edl_path"])
+        if xmls:
+            _save_last_edius(xmls, edls, pdata.get("project_name") or "AI_Video_Flow")
+
+    return edius_adapter.send_to_running_edius(xmls, edls, prefer_edl=prefer_edl)
 
 
 def _add_voiceover_xml(job_id: str, plan: Dict[str, Any], xml_path: str) -> None:
@@ -3162,11 +3232,14 @@ class AppRequestHandler(SimpleHTTPRequestHandler):
         elif self.path == "/api/edius/launch":
             self._json(edius_adapter.launch())
 
+        elif self.path == "/api/edius/send":
+            self._json(send_to_edius(prefer_edl=bool(data.get("prefer_edl"))))
+
         elif self.path == "/api/edius/export":
             import glob
             plans_found = glob.glob(os.path.join(OUTPUT_DIR, "*_plan_*.json"))
             if not plans_found:
-                self._json({"success": False, "error": "Koi edit plan nahi mila. Pehle 'Start AI Trimming' run karein."})
+                self._json({"success": False, "error": "Koi edit plan nahi mila. Pehle 'Build timelines' run karein."})
             else:
                 plans_found.sort(key=os.path.getmtime, reverse=True)
                 with open(plans_found[0], "r", encoding="utf-8") as f:
@@ -3174,6 +3247,7 @@ class AppRequestHandler(SimpleHTTPRequestHandler):
                 edius_dir = os.path.join(OUTPUT_DIR, "edius_timelines")
                 os.makedirs(edius_dir, exist_ok=True)
                 exported = []
+                exported_edls = []
                 for pk, pv in pdata.get("plans", {}).items():
                     sname = pv.get("sequence_name") or f"EDIUS_{pk}"
                     xout = os.path.join(edius_dir, f"{sname}_EDIUS.xml")
@@ -3187,11 +3261,19 @@ class AppRequestHandler(SimpleHTTPRequestHandler):
                     )
                     if r.get("success"):
                         exported.append(xout)
+                        if r.get("edl_path"):
+                            exported_edls.append(r["edl_path"])
+                if exported:
+                    _save_last_edius(exported, exported_edls, pdata.get("project_name") or "AI_Video_Flow")
+                bridge = edius_adapter.send_to_running_edius(exported, exported_edls) if exported else {}
                 self._json({
                     "success": True,
-                    "message": f"{len(exported)} EDIUS XML timeline(s) export ho gayi!",
+                    "sent": bool(bridge.get("sent")),
+                    "needs_admin": bool(bridge.get("needs_admin")),
+                    "message": bridge.get("message") or f"{len(exported)} EDIUS XML & EDL timeline(s) export ho gayi!",
                     "xmls": exported,
-                    "edius_dir": edius_dir
+                    "edls": exported_edls,
+                    "edius_dir": edius_dir,
                 })
 
         elif self.path == "/api/browse":

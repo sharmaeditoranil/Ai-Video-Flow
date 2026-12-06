@@ -185,10 +185,21 @@
     $("set-premiere").textContent = pText;
 
     const ed = data.edius || {};
-    const edText = ed.installed ? (ed.running ? "Running" : "Installed") : (ed.system_os && ed.system_os !== "Windows" ? "Windows only" : "Not installed");
-    setStatus("st-edius", ed.running ? "ok" : (ed.installed ? "warn" : ""), `EDIUS: ${edText}`);
+    const edDongle = ed.dongle_vendor || (ed.dongle_detected ? "Dongle" : "");
+    const edProj = ed.active_project_name || "";
+    const edText = ed.running
+      ? (edDongle ? `Running (${edDongle})` : "Running")
+      : (ed.installed ? (edDongle ? `Installed · ${edDongle}` : "Installed") : (ed.system_os && ed.system_os !== "Windows" ? "Windows only" : "Not installed"));
+    const edTip = ed.running
+      ? (ed.uipi_blocked
+        ? `EDIUS (${edProj || ed.window_title || edDongle || "Dongle"}) Admin mode me hai — send karte waqt UAC popup par Yes dabayein`
+        : `EDIUS connected${edDongle ? ` (${edDongle})` : ""}${edProj ? ` · Project: ${edProj}` : ""}`)
+      : `EDIUS: ${edText}`;
+    setStatus("st-edius", ed.running ? "ok" : (ed.installed ? "warn" : ""), edTip);
     setBadge("home-edius-badge", edText, ed.running ? "ok" : "warn");
-    $("home-edius-version").textContent = ed.installed ? (ed.app_name || ed.version || "Installed") : (edText === "Windows only" ? "Use the XML export" : "—");
+    $("home-edius-version").textContent = ed.running
+      ? (edProj ? `Project: ${edProj}` : (ed.window_title || ed.app_name || ed.version || "Running"))
+      : (ed.installed ? (ed.app_name || ed.version || "Installed") : (edText === "Windows only" ? "Use the XML export" : "—"));
 
     setStatus("st-claude", c.configured ? "ok" : "warn", c.configured ? "Claude Desktop is connected" : "Press Connect to link Claude Desktop");
     setBadge("home-claude-badge", c.configured ? "Connected" : "Not connected", c.configured ? "ok" : "warn");
@@ -604,9 +615,10 @@
         log(consoleBox, r.success ? r.message : r.error, r.success ? "info" : "warning");
       }
       if (nle === "edius" || nle === "both") {
-        const r = await api("/api/edius/export", {});
-        log(consoleBox, r.success ? `${r.message} In EDIUS: File → Import Project → FCP XML.` : r.error, r.success ? "info" : "warning");
-        if (r.success) api("/api/open-folder", { path: r.edius_dir || "" });
+        log(consoleBox, "Sending timelines directly to open EDIUS (Standard / Dongle safe)…", "info");
+        const r = await api("/api/edius/send", {});
+        log(consoleBox, r.success ? r.message : r.error, r.success ? (r.needs_admin ? "warning" : "info") : "warning");
+        if (r.success && !r.sent && r.edius_dir) api("/api/open-folder", { path: r.edius_dir });
       }
       if (nle === "premiere" || nle === "both") {
         log(consoleBox, "Sending the last timelines to Premiere Pro as a new project (it opens if it is closed)…", "info");
@@ -1079,7 +1091,7 @@
       renderStatus(d);
       box.innerHTML = "";
       const env = d.environment;
-      const items = [["App", `v1.1.22 · ${env.os}`], ["Python", env.python], ["Output folder", env.output_dir]];
+      const items = [["App", `v1.1.23 · ${env.os}`], ["Python", env.python], ["Output folder", env.output_dir]];
       Object.entries(env.dependencies).forEach(([k, v]) => items.push([k, v || "missing"]));
       items.forEach(([k, v]) => {
         const it = document.createElement("div");

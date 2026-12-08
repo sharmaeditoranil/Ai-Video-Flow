@@ -2469,9 +2469,10 @@ DIRECTOR_TOOLS: List[Dict[str, Any]] = [
      "input_schema": {"type": "object", "properties": {"key": {"type": "string"}}, "required": ["key"]}},
     {"name": "director_build_timeline",
      "description": "CUT the edit: builds a timeline from your own shot list, in order, saves it in the project and sends it "
-                    "to DaVinci Resolve / Premiere Pro / EDIUS. Each cut: clip (index from director_list_clips), in / out "
-                    "in SOURCE seconds, optional speed_percent (50 = slow motion) and role. Re-using a key replaces that "
-                    "timeline (a new version is created in the editor).",
+                    "to DaVinci Resolve / Premiere Pro / EDIUS. Each cut specifies EITHER clip (index from director_list_clips) "
+                    "OR file_path (a custom video/title/motion-graphic you rendered in AVF_WORK via run_code!), plus in / out "
+                    "in SOURCE seconds, optional speed_percent (50 = slow motion on high-fps clips) and role. Re-using a key "
+                    "replaces that timeline.",
      "input_schema": {"type": "object", "properties": {
          "key": {"type": "string", "description": "teaser | highlight | full_film | reel | any short id"},
          "sequence_name": {"type": "string"},
@@ -2479,11 +2480,13 @@ DIRECTOR_TOOLS: List[Dict[str, Any]] = [
          "music": {"type": "string", "description": "song path for the music track ('' = none, omit = project song)"},
          "snap_to_beats": {"type": "boolean", "default": False, "description": "trim cuts so each lands on a beat"},
          "cuts": {"type": "array", "items": {"type": "object", "properties": {
-             "clip": {"type": "integer"}, "in": {"type": "number"}, "out": {"type": "number"},
+             "clip": {"type": "integer", "description": "index from director_list_clips (omit when using file_path)"},
+             "file_path": {"type": "string", "description": "absolute path to a custom rendered clip/title/graphic in AVF_WORK"},
+             "in": {"type": "number"}, "out": {"type": "number"},
              "speed_percent": {"type": "integer", "default": 100}, "role": {"type": "string"},
              "live_sound": {"type": "boolean", "description": "play this clip's own sound (vows, speech) and duck the music -18 dB"},
              "note": {"type": "string", "description": "why this shot (becomes a timeline marker)"}},
-             "required": ["clip", "in", "out"]}},
+             "required": ["in", "out"]}},
          "markers": {"type": "array", "items": {"type": "object", "properties": {
              "seconds": {"type": "number"}, "name": {"type": "string"}}, "required": ["seconds", "name"]}},
          "editor": {"type": "string", "enum": ["project", "resolve", "premiere", "edius", "both", "none"], "default": "project"}},
@@ -2537,10 +2540,12 @@ DIRECTOR_GUIDE = (
     "4. Refine to studio quality: rebuild with director_build_timeline (exact source in/out inside each clip's usable window; "
     "50% slow motion ONLY on high-fps clips >= 48 fps; shot-size contrast Wide -> Mid -> Close; snap_to_beats when music leads; "
     "live_sound=true for emotional vows over instrumental parts; a short creative note per cut).\n"
-    "5. Finish in the editor with color/LUT, letterbox, markers, or HyperFrames titles when asked.\n"
-    "6. End with a clear studio summary of what you cut and why, in the user's language (Hindi/Hinglish/English).\n"
-    "When no built-in tool covers a custom visual/audio need and run_code is available, write a focused Python script "
-    "(save outputs in AVF_WORK, never touch original footage), verify stdout, then continue with the tools.\n"
+    "5. Code like Claude Code (run_code): Whenever custom animated titles, wedding name cards, motion-graphics scenes, "
+    "custom FFmpeg speed-ramps/effects, audio risers/mixes, or HyperFrames renders will elevate the edit, write and run a "
+    "clean Python script via run_code saving output MP4/PNG files inside AVF_WORK. Visually verify your rendered clip with "
+    "director_view_media(path=...), iterate if anything overlaps or looks dull, then drop that rendered clip straight onto "
+    "the timeline via director_build_timeline using file_path!\n"
+    "6. Finish in the editor with color/LUT, letterbox, markers, or titles, and end with a clear studio summary in the user's language (Hindi/Hinglish/English).\n"
     "Footage paths the user writes in quotes are files on this computer - open them with your tools."
 )
 
@@ -2757,22 +2762,40 @@ def director_call(name: str, args: Dict[str, Any], job_id: str = "") -> Any:
         key = re.sub(r"[^A-Za-z0-9_\-]", "_", str(args.get("key") or "ai_edit"))[:40]
         entries, t, problems = [], 0.0, []
         for n, cut in enumerate(args.get("cuts") or []):
-            i = int(cut.get("clip", -1))
-            if not 0 <= i < len(analyzed):
-                problems.append(f"cut {n}: clip {i} does not exist")
-                continue
-            c = analyzed[i]
-            fps = float(c.get("native_fps") or 25.0)
-            dur = float(c.get("duration") or 0)
+            custom_fp = os.path.expanduser(str(cut.get("file_path") or "").strip().strip('"'))
+            if custom_fp:
+                if not os.path.isfile(custom_fp):
+                    problems.append(f"cut {n}: file_path not found: {custom_fp}")
+                    continue
+                still = os.path.splitext(custom_fp)[1].lower() in STILL_EXTS
+                try:
+                    from packages.ai_engine.fcp_xml import media_info
+                    mi = media_info(custom_fp)
+                    fps = float(mi.get("fps") or 25.0)
+                    dur = float(mi.get("duration") or 0.0)
+                except Exception:
+                    fps, dur = 25.0, 0.0
+                c = {"file_path": os.path.abspath(custom_fp), "native_fps": fps, "duration": dur,
+                     "shot_type": "graphic" if still else "custom", "is_still": still}
+            else:
+                i = int(cut.get("clip", -1))
+                if not 0 <= i < len(analyzed):
+                    problems.append(f"cut {n}: clip {i} does not exist")
+                    continue
+                c = analyzed[i]
+                fps = float(c.get("native_fps") or 25.0)
+                dur = float(c.get("duration") or 0)
+                still = _dir_is_still(c)
             a, b = float(cut.get("in", 0)), float(cut.get("out", 0))
             speed = min(400, max(10, int(cut.get("speed_percent") or 100)))
-            still = _dir_is_still(c)
             if still:
                 a, b, speed = 0.0, max(0.5, b - a), 100
             else:
-                a, b = max(0.0, min(a, dur)), max(0.0, min(b, dur))
+                if dur > 0:
+                    a, b = max(0.0, min(a, dur)), max(0.0, min(b, dur))
                 if b - a < 0.2:
-                    problems.append(f"cut {n}: clip {i} in/out {cut.get('in')}-{cut.get('out')} is outside its {dur}s")
+                    label = custom_fp or f"clip {cut.get('clip')}"
+                    problems.append(f"cut {n}: {label} in/out {cut.get('in')}-{cut.get('out')} is outside its {dur}s")
                     continue
             length = round((b - a) * 100.0 / speed, 3)
             entries.append({"clip_name": os.path.basename(c.get("file_path", "")), "file_path": c.get("file_path"),
@@ -3053,9 +3076,9 @@ def smart_ai_settings() -> Dict[str, Any]:
             data = json.load(f)
     except (OSError, ValueError):
         data = {}
-    # Enabled by default on macOS (Apple sandbox-exec protects footage & blocks internet); opt-in on Windows
-    default_allow = platform.system() == "Darwin"
-    return {"allow_code": bool(data.get("allow_code", default_allow)), "sandboxed": platform.system() == "Darwin"}
+    # Claude-Code mode ON by default on both macOS (sandbox-exec) and Windows (footage write-guard),
+    # unless the user explicitly turns it off in Settings.
+    return {"allow_code": bool(data.get("allow_code", True)), "sandboxed": platform.system() == "Darwin"}
 
 
 def save_smart_ai_settings(allow_code: bool) -> Dict[str, Any]:
@@ -3097,20 +3120,58 @@ def _python_command(script: str) -> List[str]:
     return [sys.executable, script]
 
 
+_FOOTAGE_GUARD_PREAMBLE = r"""
+# --- AI Video Flow Footage Write-Protection Guard (non-destructive safety) ---
+import os as _avf_os, shutil as _avf_shutil
+_AVF_PROTECTED_DIR = _avf_os.path.realpath(_avf_os.environ.get("AVF_FOOTAGE", "")) if _avf_os.environ.get("AVF_FOOTAGE") else ""
+def _avf_assert_not_footage(p):
+    if not _AVF_PROTECTED_DIR or not p:
+        return
+    try:
+        rp = _avf_os.path.realpath(_avf_os.fspath(p))
+        if rp == _AVF_PROTECTED_DIR or rp.startswith(_AVF_PROTECTED_DIR + _avf_os.sep):
+            raise PermissionError(f"Blocked modifying original footage: {p}")
+    except PermissionError:
+        raise
+    except Exception:
+        pass
+if _AVF_PROTECTED_DIR:
+    _orig_rm, _orig_ul, _orig_rd = _avf_os.remove, _avf_os.unlink, _avf_os.rmdir
+    _orig_rn, _orig_rp = _avf_os.rename, _avf_os.replace
+    _orig_rt, _orig_mv = _avf_shutil.rmtree, _avf_shutil.move
+    _avf_os.remove = lambda p, *a, **k: (_avf_assert_not_footage(p), _orig_rm(p, *a, **k))[1]
+    _avf_os.unlink = lambda p, *a, **k: (_avf_assert_not_footage(p), _orig_ul(p, *a, **k))[1]
+    _avf_os.rmdir  = lambda p, *a, **k: (_avf_assert_not_footage(p), _orig_rd(p, *a, **k))[1]
+    _avf_os.rename = lambda s, d, *a, **k: (_avf_assert_not_footage(s), _avf_assert_not_footage(d), _orig_rn(s, d, *a, **k))[2]
+    _avf_os.replace = lambda s, d, *a, **k: (_avf_assert_not_footage(s), _avf_assert_not_footage(d), _orig_rp(s, d, *a, **k))[2]
+    _avf_shutil.rmtree = lambda p, *a, **k: (_avf_assert_not_footage(p), _orig_rt(p, *a, **k))[1]
+    _avf_shutil.move = lambda s, d, *a, **k: (_avf_assert_not_footage(s), _avf_assert_not_footage(d), _orig_mv(s, d, *a, **k))[2]
+# --- End Guard ---
+"""
+
+
 def run_code(code: str, purpose: str = "", timeout: int = CODE_TIMEOUT, job_id: str = "",
              work_dir: Optional[str] = None, sandbox: Optional[bool] = None) -> Dict[str, Any]:
-    """Runs a Python script written by Smart AI. Environment: AVF_WORK (its folder), AVF_OUTPUT, AVF_PROJECT
-    (the project JSON), AVF_FFMPEG; the app's packages are importable."""
+    """Runs a Python script written by Smart AI (Claude-Code mode). Environment: AVF_WORK (writable output folder),
+    AVF_OUTPUT, AVF_PROJECT (project JSON), AVF_FOOTAGE (read-only raw footage folder), AVF_FFMPEG; all repo
+    packages under `packages.*` are importable."""
     work = work_dir or code_work_dir()
     os.makedirs(work, exist_ok=True)
     stamp = time.strftime("%Y%m%d_%H%M%S") + f"_{uuid.uuid4().hex[:4]}"
     script = os.path.join(work, f"script_{stamp}.py")
     with open(script, "w", encoding="utf-8") as f:
-        f.write(f"# Smart AI script: {purpose[:200]}\n" + code)
+        f.write(f"# Smart AI script: {purpose[:200]}\n" + _FOOTAGE_GUARD_PREAMBLE + "\n" + code)
     env = dict(os.environ)
     try:
         from packages.ai_engine.audio_io import ffmpeg_path
         env["AVF_FFMPEG"] = ffmpeg_path()
+    except Exception:
+        pass
+    try:
+        lp = os.path.join(OUTPUT_DIR, "last_plan.json")
+        if os.path.isfile(lp):
+            with open(lp, "r", encoding="utf-8") as lf:
+                env["AVF_FOOTAGE"] = str(json.load(lf).get("folder") or "")
     except Exception:
         pass
     tmp = os.path.join(work, ".tmp")
@@ -3143,11 +3204,15 @@ def run_code(code: str, purpose: str = "", timeout: int = CODE_TIMEOUT, job_id: 
 
 RUN_CODE_TOOL = {
     "name": "run_code",
-    "description": "Write and run your own Python (like Claude Code) when no other tool can do the job: custom analysis, "
-                   "ffmpeg renders, batch file work, reading the project. Runs with the app's Python and libraries "
-                   "(numpy, cv2, librosa, PIL, the app's packages). Environment: AVF_WORK (your folder - put new files "
-                   "here), AVF_OUTPUT, AVF_PROJECT (project JSON with 'analyzed' clips and 'plans'), AVF_FFMPEG. Never "
-                   "change, move or delete the editor's footage. Print what you need to see; stdout comes back to you.",
+    "description": "CLAUDE-CODE PYTHON RUNNER: Write and run your own Python 3 scripts directly inside the AI Video Flow "
+                   "engine — just like Claude Code working inside the repo! Use it for custom animated titles, motion-graphics "
+                   "scenes, HyperFrames/Pillow/FFmpeg renders, speed-ramps, audio mixing/SFX, deep footage/beat inspection, "
+                   "or custom NLE scripts. Full libraries & repo packages are importable: numpy, cv2, PIL, librosa, soundfile, "
+                   "packages.ai_engine (motion_ad, image_motion, beat_analyzer, color_transfer_engine, story_planner, ai_audio, "
+                   "fcp_xml), packages.hyperframes_engine.hyperframes_service, packages.core_resolve, core_premiere, core_edius. "
+                   "Environment: AVF_WORK (save all new renders here — then inspect them with director_view_media and place them "
+                   "on the timeline via director_build_timeline using file_path!), AVF_OUTPUT, AVF_PROJECT (last_plan.json), "
+                   "AVF_FOOTAGE (read-only), AVF_FFMPEG. Never modify original footage. Print results to stdout.",
     "input_schema": {"type": "object", "properties": {
         "code": {"type": "string", "description": "a complete Python 3 script"},
         "purpose": {"type": "string", "description": "one line: what this script does (shown to the editor)"},

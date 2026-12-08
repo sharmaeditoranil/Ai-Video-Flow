@@ -315,6 +315,22 @@ public class EdiusWin32 {
         return 0;
     }
 
+    public static System.Collections.Generic.List<IntPtr> ListVisibleWindowsForPid(uint targetPid) {
+        var list = new System.Collections.Generic.List<IntPtr>();
+        EnumWindows((h, lp) => {
+            if (!IsWindowVisible(h)) return true;
+            uint p;
+            GetWindowThreadProcessId(h, out p);
+            if (p != targetPid) return true;
+            StringBuilder cls = new StringBuilder(128);
+            GetClassName(h, cls, 128);
+            if (cls.ToString() == "#32770") return true;
+            list.Add(h);
+            return true;
+        }, IntPtr.Zero);
+        return list;
+    }
+
     public static IntPtr FindDialogForPid(uint targetPid, string mustContainTitle) {
         IntPtr found = IntPtr.Zero;
         EnumWindows((h, lp) => {
@@ -493,6 +509,16 @@ try {
         }
 
         $m = Trigger-EdiusFcpXmlDialog $hwnd ([uint32]$TargetPid) ([bool]$PreferEdl)
+        if (-not $m) {
+            # Dual-monitor / multi-window Dongle EDIUS fallback: try other visible top-level windows of the same EDIUS PID
+            foreach ($altHwnd in [EdiusWin32]::ListVisibleWindowsForPid([uint32]$TargetPid)) {
+                if ($altHwnd -eq $hwnd) { continue }
+                [EdiusWin32]::ForceForeground($altHwnd)
+                Start-Sleep -Milliseconds 150
+                $m = Trigger-EdiusFcpXmlDialog $altHwnd ([uint32]$TargetPid) ([bool]$PreferEdl)
+                if ($m) { $hwnd = $altHwnd; break }
+            }
+        }
         if (-not $m) {
             $errMsg = "Could not locate File -> Import Project -> FCP XML menu in EDIUS."
             break

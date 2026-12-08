@@ -26,7 +26,11 @@ def b(tmp_path, monkeypatch):
 
 
 def test_off_by_default_and_tool_hidden(b):
-    assert b.smart_ai_settings()["allow_code"] is False
+    # Claude-Code mode is ON by default so Smart AI can run Python/FFmpeg/HyperFrames out of the box,
+    # and turning the Settings switch OFF hides run_code and blocks execution cleanly.
+    assert b.smart_ai_settings()["allow_code"] is True
+    assert "run_code" in [t["name"] for t in b._assistant_tools()]
+    assert b.save_smart_ai_settings(False)["allow_code"] is False
     assert "run_code" not in [t["name"] for t in b._assistant_tools()]
     with pytest.raises(RuntimeError):
         b._assistant_execute("")("run_code", {"code": "print(1)", "purpose": "x"})

@@ -257,8 +257,60 @@ def _write(root: ET.Element, xml_path: str) -> None:
         fh.write(body.replace("?>", "?>\n<!DOCTYPE xmeml>", 1))
 
 
-def add_audio_track(xml_path: str, audio_path: str, seconds: float, start_seconds: float = 0.0) -> bool:
-    """Adds `audio_path` (e.g. an AI voiceover) on a new audio track of an existing FCP 7 XML sequence."""
+def append_transition_item(
+    track_el: ET.Element,
+    transition_kind: str,
+    cut_frame: int,
+    duration_frames: int,
+    fps_int: int,
+    ntsc_str: str = "FALSE",
+) -> bool:
+    """Appends an industry-standard FCP7 XML <transitionitem> centered at `cut_frame`.
+    Natively imported by Adobe Premiere Pro, Grass Valley EDIUS (7/8/9/X/11 & Dongle), and DaVinci Resolve."""
+    k = (transition_kind or "cut").strip().lower()
+    if k in ("", "cut", "none"):
+        return False
+    half = max(2, int(duration_frames) // 2)
+    start_f = max(0, int(cut_frame) - half)
+    end_f = int(cut_frame) + half
+    if k in ("dip_white", "flash", "light_leak", "golden_leak"):
+        eff_name, eff_id = "Dip to Color Dissolve", "Dip to Color Dissolve"
+        color_rgb = (255, 255, 255) if k in ("dip_white", "flash") else (255, 232, 180)
+    elif k in ("dip_black",):
+        eff_name, eff_id = "Dip to Color Dissolve", "Dip to Color Dissolve"
+        color_rgb = (0, 0, 0)
+    else:
+        eff_name, eff_id = "Cross Dissolve", "Cross Dissolve"
+        color_rgb = None
+
+    tr = ET.SubElement(track_el, "transitionitem")
+    r = ET.SubElement(tr, "rate")
+    ET.SubElement(r, "timebase").text = str(int(fps_int))
+    ET.SubElement(r, "ntsc").text = ntsc_str
+    ET.SubElement(tr, "start").text = str(start_f)
+    ET.SubElement(tr, "end").text = str(end_f)
+    ET.SubElement(tr, "alignment").text = "center"
+    eff = ET.SubElement(tr, "effect")
+    ET.SubElement(eff, "name").text = eff_name
+    ET.SubElement(eff, "effectid").text = eff_id
+    ET.SubElement(eff, "effectcategory").text = "Dissolve"
+    ET.SubElement(eff, "effecttype").text = "transition"
+    ET.SubElement(eff, "mediatype").text = "video"
+    if color_rgb is not None:
+        param = ET.SubElement(eff, "parameter")
+        ET.SubElement(param, "parameterid").text = "color"
+        ET.SubElement(param, "name").text = "Color"
+        val = ET.SubElement(param, "value")
+        ET.SubElement(val, "alpha").text = "255"
+        ET.SubElement(val, "red").text = str(color_rgb[0])
+        ET.SubElement(val, "green").text = str(color_rgb[1])
+        ET.SubElement(val, "blue").text = str(color_rgb[2])
+    return True
+
+
+def add_audio_track(xml_path: str, audio_path: str, seconds: float, start_seconds: float = 0.0,
+                    tag: str = "ai-audio") -> bool:
+    """Adds `audio_path` (e.g. an AI voiceover or Transition SFX track) on a new audio track of an existing FCP 7 XML sequence."""
     root = ET.parse(xml_path).getroot()
     seq = root.find(".//sequence")  # EDIUS files wrap it in <project><children>
     media = seq.find("media") if seq is not None else None
@@ -269,7 +321,13 @@ def add_audio_track(xml_path: str, audio_path: str, seconds: float, start_second
         audio = ET.SubElement(media, "audio")
     fps_i = int((seq.findtext("rate/timebase") or "25").strip() or 25)
     start, length = int(round(start_seconds * fps_i)), max(1, int(round(seconds * fps_i)))
-    item = ET.SubElement(ET.SubElement(audio, "track"), "clipitem", id="clipitem-ai-audio-1")
+    safe_tag = re.sub(r"[^A-Za-z0-9_\-]", "-", str(tag or "ai-audio"))[:24]
+    existing_tracks = len(audio.findall("track"))
+    uid = f"{safe_tag}-{existing_tracks + 1}"
+    t_el = ET.SubElement(audio, "track")
+    ET.SubElement(t_el, "enabled").text = "TRUE"
+    ET.SubElement(t_el, "locked").text = "FALSE"
+    item = ET.SubElement(t_el, "clipitem", id=f"clipitem-{uid}")
     ET.SubElement(item, "name").text = os.path.basename(audio_path)
     ET.SubElement(item, "duration").text = str(length)
     _rate(item, fps_i)
@@ -277,10 +335,13 @@ def add_audio_track(xml_path: str, audio_path: str, seconds: float, start_second
     ET.SubElement(item, "end").text = str(start + length)
     ET.SubElement(item, "in").text = "0"
     ET.SubElement(item, "out").text = str(length)
-    f = ET.SubElement(item, "file", id="file-ai-audio-1")
+    f = ET.SubElement(item, "file", id=f"file-{uid}")
     ET.SubElement(f, "name").text = os.path.basename(audio_path)
     ET.SubElement(f, "pathurl").text = _pathurl(audio_path)
     _rate(f, fps_i)
+    st = ET.SubElement(item, "sourcetrack")
+    ET.SubElement(st, "mediatype").text = "audio"
+    ET.SubElement(st, "trackindex").text = "1"
     total = seq.find("duration")
     if total is not None and (total.text or "").isdigit():
         total.text = str(max(int(total.text), start + length))

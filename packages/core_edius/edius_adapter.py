@@ -1698,7 +1698,7 @@ class EdiusAdapter:
         """Constructs FCP 7 XML (xmeml v4) cleanly structured for EDIUS Pro 7/8/9/X/11
         with URL-encoded file URIs, guaranteed file durations, audio format block,
         linked V1/A1 clipitems, NTSC/PAL flag, and DOCTYPE."""
-        from packages.ai_engine.fcp_xml import at_timebase, describe_files
+        from packages.ai_engine.fcp_xml import at_timebase, describe_files, append_transition_item
 
         exact_fps, fps_int, is_ntsc = _normalize_fps(fps)
         ntsc_str = "TRUE" if is_ntsc else "FALSE"
@@ -1791,6 +1791,13 @@ class EdiusAdapter:
             in_frame = max(int(clip.get("in_frame", 0)), 0)
             out_frame = max(int(clip.get("out_frame", in_frame + int(fps_int * 3))), in_frame + 1)
             dur_frames = max(out_frame - in_frame, 1)
+
+            # Native FCP7 XML transition entering this clip (natively parsed by EDIUS 7/8/9/X/11 & Dongles!)
+            trans_kind = str(clip.get("transition") or "cut").strip().lower()
+            if idx > 1 and trans_kind not in ("", "cut", "none"):
+                trans_sec = float(clip.get("transition_duration") or 0.4)
+                trans_f = max(4, min(int(round(trans_sec * exact_fps)), dur_frames // 2))
+                append_transition_item(vtrack1, trans_kind, curr_frame, trans_f, fps_int, ntsc_str)
 
             v_id = f"clipitem-v1-{idx}"
             a_id = f"clipitem-a1-{idx}"

@@ -50,7 +50,7 @@ PSD_EXTS = {".psd", ".psb"}
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp", ".webp", ".svg"} | PSD_EXTS
 STILL_EXTS = IMAGE_EXTS
 OUTPUT_DIR = os.path.join(os.path.expanduser("~"), "AI-Video-Flow-Output")
-APP_VERSION = "1.1.24"  # launcher only reuses an already-running server with the same version
+APP_VERSION = "1.1.25"  # launcher only reuses an already-running server with the same version
 
 SESSION_TOKEN = os.environ.get("AVF_SESSION_TOKEN", "")
 ALLOWED_HOSTS: set = set()
@@ -409,20 +409,22 @@ def _append_plan_to_resolve(plan: Dict[str, Any], items_by_path: Dict[str, Any])
         return 0
     if not resolve_adapter.append_clips_to_timeline(entries, plan.get("sequence_name")):
         return 0
-    # Music bed from 0:00 and the AI voiceover from 1 s, each on its own audio track
+    # Music bed from 0:00, Transition/Beat SFX track from 0:00, and AI voiceover from 1 s (each on its own audio track)
     end = float(plan.get("total_duration") or 0)
     if plan.get("audio") and os.path.isfile(plan["audio"]) and end > 0:
-        _append_audio_to_resolve(plan["audio"], end, 0.0)
+        _append_audio_to_resolve(plan["audio"], end, 0.0, bin_name="03_MUSIC")
+    if plan.get("sfx_track") and os.path.isfile(plan["sfx_track"]) and end > 0:
+        _append_audio_to_resolve(plan["sfx_track"], end + 0.5, 0.0, bin_name="04_SFX")
     if plan.get("voiceover") and os.path.isfile(plan["voiceover"]):
-        _append_audio_to_resolve(plan["voiceover"], float(plan.get("voiceover_duration") or 0), 1.0)
+        _append_audio_to_resolve(plan["voiceover"], float(plan.get("voiceover_duration") or 0), 1.0, bin_name="04_AUDIO_VO")
     return len(entries)
 
 
-def _append_audio_to_resolve(path: str, seconds: float, at_seconds: float) -> bool:
+def _append_audio_to_resolve(path: str, seconds: float, at_seconds: float, bin_name: str = "03_MUSIC") -> bool:
     """Puts an audio file on a new audio track of the current Resolve timeline."""
     project = resolve_adapter._current_project
     tl = project.GetCurrentTimeline() if project else None
-    items = resolve_adapter.import_media_files([path], bin_name="03_MUSIC") if tl else None
+    items = resolve_adapter.import_media_files([path], bin_name=bin_name) if tl else None
     if not items or seconds <= 0:
         return False
     try:
@@ -578,6 +580,8 @@ def _export_plans(job_id: str, plans: Dict[str, Dict[str, Any]], target_nle: str
                     fps = float(p.get("fps") or 25.0)
                     for m in (markers or {}).get(key, []):
                         resolve_adapter.add_timeline_marker(int(m["seconds"] * fps), "Blue", m["name"], m.get("note", ""))
+                    if p.get("color_lut_path") and os.path.isfile(str(p.get("color_lut_path"))):
+                        resolve_adapter.apply_lut_to_timeline(p["color_lut_path"])
             resolve_adapter.save_project()
         else:
             _log(job_id, "DaVinci Resolve is not connected — skipped the Resolve timelines (the plan is saved).", "warning")
@@ -726,10 +730,17 @@ def send_to_edius(prefer_edl: bool = False) -> Dict[str, Any]:
 
 
 def _add_voiceover_xml(job_id: str, plan: Dict[str, Any], xml_path: str) -> None:
+    """Attaches extra synced audio tracks (AI voiceover + Transition/Beat SFX track) to an FCP7 XML sequence."""
+    from packages.ai_engine.fcp_xml import add_audio_track
+    if plan.get("sfx_track") and os.path.isfile(plan["sfx_track"]):
+        try:
+            dur = max(1.0, float(plan.get("total_duration") or 0) + 0.5)
+            add_audio_track(xml_path, plan["sfx_track"], dur, 0.0, tag="sfx-design")
+        except Exception as e:
+            _log(job_id, f"Could not add the SFX track to {os.path.basename(xml_path)}: {e}", "warning")
     if plan.get("voiceover") and os.path.isfile(plan["voiceover"]):
         try:
-            from packages.ai_engine.fcp_xml import add_audio_track
-            add_audio_track(xml_path, plan["voiceover"], float(plan.get("voiceover_duration") or 0), 1.0)
+            add_audio_track(xml_path, plan["voiceover"], float(plan.get("voiceover_duration") or 0), 1.0, tag="voiceover")
         except Exception as e:
             _log(job_id, f"Could not add the voiceover to {os.path.basename(xml_path)}: {e}", "warning")
 
@@ -1765,15 +1776,24 @@ def _run_claude_code_director_build(
         + ("Call director_analyze_audio(transcribe=True) on the voiceover/audio. " if (mode == "custom" or is_motion_graphics) and audio_path else "Call director_analyze_audio on the song if present. ")
         + ("Call director_view_media on the reference video. " if ref_video else "")
         + "Call director_people and director_vows if this is a wedding.\n"
-        "2. WATCH REAL FRAMES: Call director_view_clips on your top candidate shots (prefer tier A, sharp focus, open eyes, genuine emotion, couple/hero visibility). NEVER pick shots blindly from filenames.\n"
-        "3. CRAFT & SELF-CRITIQUE EVERY TIMELINE:\n"
-        "   - For wedding formats, you can optionally draft fast with director_auto_edit(editor='none'), then inspect the chosen cuts visually with director_view_clips, replace any weak/repeated/blurred shots, tighten pacing to hit the song's drops/bars, and commit the polished cut with director_build_timeline.\n"
-        "   - Apply slow motion (speed_percent: 50) ONLY on high-fps clips (fps >= 48) for dramatic emotional hero moments; keep 24-30fps clips at 100% so they never stutter.\n"
+        "2. WATCH REAL FRAMES & FIND EXACT ACTING/MOVEMENT ONSET: Call director_view_clips on your top candidate shots (prefer tier A, sharp focus, open eyes, genuine emotion, couple/hero visibility). "
+        "CRITICAL RULE — ACTIVE ACTING/MOVEMENT ONLY (ZERO WAITING FRAMES!): Look at each clip's `act` [action_start, action_end] window and `motion` curve (0-100 per second) AND visually verify the frames. "
+        "ONLY cut the exact span where the actor / bride / groom / subject is actively moving or performing (turning, smiling, looking, walking, sitting, dancing, garlanding, ritual hand movement). "
+        "STRICTLY CUT OUT pre-action waiting-for-cue heads and post-action dead idle tails (e.g. if a 10s clip has movement only from 2.5s to 7.5s, cut 2.5-7.5s, NEVER 0.0-5.0s!). Skip dead/static clips unless truly needed for an establishing decor shot.\n"
+        "3. CRAFT & SELF-CRITIQUE EVERY TIMELINE WITH AUDIO-MATCHED TRANSITIONS, CINEMA VFX, MATCHED SFX & BALANCED COLOR:\n"
+        "   - For wedding formats, you can optionally draft fast with director_auto_edit(editor='none'), then inspect the chosen cuts visually with director_view_clips, replace any weak/static/waiting/repeated/blurred shots, tighten pacing to hit the song's drops/bars, and commit the polished cut with director_build_timeline.\n"
+        "   - TRANSITIONS + MATCHED AUDIO SFX: Never make a flat edit that feels like raw video pasted onto an MP3! Set purposeful `transition` per cut matched to the music (`cross_dissolve` / `light_leak` on romantic emotional swells, `whip_pan` / `zoom_punch` / `dip_white` / `film_burn` on energetic hits/chorus drops, sharp `cut` on rhythmic beats). Keep `auto_sfx: true` (default) so every transition, video effect, and song drop automatically gets frame-synced 48 kHz stereo sound design (whooshes, shimmers, risers, shutter snaps, sub-bass drops) on its own SFX audio track!\n"
+        "   - AUDIO-SYNCED FILM VIDEO FX: Layer tasteful cinematic film `fx` on ~40-55% of hero shots matched to the song's emotion & rhythm: `dreamy_halation` / `warm_glow` / `slow_push_in` on romantic couple/bridal closeups, `golden_leak` on emotional swells, `speed_ramp` landing straight on major musical drops, `beat_pulse` / `shutter_flash` on energetic sangeet/baraat/engagement beat hits! Every FX automatically pairs with matched audio SFX.\n"
+        "   - AUTOMATIC COLOR BALANCE: Keep `color_balance: 'auto_wedding'` (or `'golden_hour'` / `'cinematic_warm'` / `'royal_film'` to match the footage mood) so exposure, white balance, and warm skin tones stay balanced seamlessly across every camera & shot!\n"
+        "   - CINEMATIC SLOW MOTION, FAST MOTION & SPEED RAMPS (AUDIO-DRIVEN): "
+        "Apply silky slow motion (`speed_percent: 50` or `fx: 'cinematic_slowmo'`) on romantic/emotional hero moments (bride twirl, veil/dupatta float, groom smile, varmala lift, emotional chorus melody — especially crisp on high-fps clips >= 48 fps, and smooth-blended on key 25-30fps moments). "
+        "Apply energetic fast motion (`speed_percent: 160-220` or `fx: 'fast_motion'`) on upbeat audio build-ups, baraat/sangeet hype, walking/dance bursts, and high-tempo transitions. "
+        "Use `fx: 'speed_ramp'` (fast rush-in -> dramatic slow-mo) landing straight on major musical drops, and `fx: 'speed_ramp_out'` (slow-mo -> energetic fast exit) launching into upbeat cuts — every speed change automatically renders cleanly for EDIUS, Premiere & Resolve AND pairs with matched whoosh/drop/swell SFX!\n"
         "   - Maintain shot-size contrast (Wide -> Mid -> Close) and never repeat the same shot back-to-back.\n"
         "   - Weave emotional spoken vow lines (live_sound: true) over quiet/instrumental sections of the song.\n"
         "   - IMPORTANT: Pass editor='none' to director_build_timeline while building/refining — our pipeline will cleanly batch-export ALL your final timelines together to "
         f"'{target_nle}' immediately after you finish (zero duplicate sequences in the editor!).\n"
-        "4. FINISH: End with a crisp 4-6 line Director's Cut Summary (in the editor's prompt language — Hindi/Hinglish/English) explaining your opening hook, story arc, music drop highlights, and shot choices."
+        "4. FINISH: End with a crisp 4-6 line Director's Cut Summary (in the editor's prompt language — Hindi/Hinglish/English) explaining your opening hook, acting-only cuts, transitions + SFX design, audio-synced video effects, and color balance."
     )
 
     try:
@@ -1822,16 +1842,21 @@ def reedit_timeline_job(job_id: str, prompt: str, target_timeline: str = "all", 
         f"Send to editor: {target_nle or 'project'}.\n"
         + (f"Reference to match (look at it): {ref_video_input}\n" if ref_video_input else "")
         + f"Editor's prompt: {prompt or 'Match the reference look and pacing.'}\n\n"
-        "Do it yourself now without asking questions: read the current timeline(s), listen to the song, look at the "
-        "footage and the reference, then rebuild the timeline(s) with director_build_timeline using the SAME key "
-        f"and editor='{target_nle or 'project'}'. Apply colour / letterbox / markers in the editor too if the prompt asks. "
+        "Do it yourself now like Claude Code without asking questions: read the current timeline(s), listen to the song, look at the "
+        "footage (cutting ONLY active acting/movement windows — no waiting heads or dead tails!) and the reference, then rebuild the "
+        f"timeline(s) with director_build_timeline using the SAME key and editor='{target_nle or 'project'}'. "
+        "Apply audio-matched transitions, cinema video FX (slow-mo, fast-mo, speed ramps, golden leak, dreamy halation, beat pulse, shutter flash), "
+        "matched stereo SFX, and color balance. "
+        "UNLIMITED CUSTOM PROMPT RULE: If the editor's prompt asks for ANY extra effect, custom Hindi/English animated title, split-screen, "
+        "vignette, reverse clip, custom color grade, custom audio mix, or anything not in built-in presets, write and run Python/FFmpeg/Pillow/OpenCV/HyperFrames "
+        "code via run_code into AVF_WORK, visually check it with director_view_media, and place it onto the timeline via file_path — NEVER say 'cannot do'! "
         "Finish with a 3-5 line summary in the prompt's language."
     )
     try:
         _log(job_id, "🪄 Smart AI Director is taking over the re-edit (looks at footage, song & reference)…", "info")
         _progress(job_id, 5)
         reply = cloud_ai_client.assistant_turn([], request, _assistant_tools(), execute, on_event=on_event,
-                                               system_extra=DIRECTOR_GUIDE)
+                                               max_steps=100, system_extra=DIRECTOR_GUIDE)
     except Exception as e:
         if built:
             _log(job_id, f"Smart AI stopped after cutting: {e}", "warning")
@@ -2431,10 +2456,12 @@ DIRECTOR_TOOLS: List[Dict[str, Any]] = [
                     "already built (key, name, clip count, duration) and how many analysed clips are available.",
      "input_schema": {"type": "object", "properties": {}}},
     {"name": "director_list_clips",
-     "description": "Table of the analysed footage clips (index, file, camera, length, usable action window, peak moment, "
-                    "shot type from face size, quality 0-100, ws = wedding score 0-100, ritual moment, camera move, "
-                    "face count, audio type, people = named roles in the shot like bride / groom / couple, tier A hero / B usable / "
-                    "C reject with a note). Prefer A shots, avoid C. "
+     "description": "Table of the analysed footage clips (index, file, camera, length, fps, use = full usable window, "
+                    "act = exact active subject-movement/acting window [start, end] with waiting heads & idle tails removed, "
+                    "has_act = true when real actor/subject movement was detected vs static, motion = 1s subject-motion curve 0-100, "
+                    "peak moment, shot type from face size, quality 0-100, ws = wedding score 0-100, ritual moment, camera move, "
+                    "face count, audio type, people = named roles like bride / groom / couple, tier A hero / B usable / C reject). "
+                    "Prefer A shots with has_act=true and cut strictly inside `act`! "
                     "Use the index with director_view_clips and director_build_timeline.",
      "input_schema": {"type": "object", "properties": {
          "offset": {"type": "integer", "default": 0},
@@ -2442,12 +2469,14 @@ DIRECTOR_TOOLS: List[Dict[str, Any]] = [
          "sort": {"type": "string", "enum": ["time", "quality"], "default": "time"},
          "camera": {"type": "string", "description": "only clips of this camera folder, e.g. 'Cam 02'"}}}},
     {"name": "director_view_clips",
-     "description": "LOOK at footage: returns real frames of the given clips (up to 16 clips per call, 1-4 frames each, "
-                    "spread over the clip's action window, each labelled with its time in seconds). Use it to pick shots, "
-                    "check focus/emotion/framing and choose exact in/out points.",
+     "description": "LOOK at footage: returns real frames of the given clips (up to 16 clips per call, 1-6 frames each, "
+                    "spread over the clip's active acting/movement window, each labelled with its exact time in seconds). "
+                    "Optional `times` lets you zoom in on exact seconds of a clip to pinpoint the exact start of actor movement.",
      "input_schema": {"type": "object", "properties": {
          "indices": {"type": "array", "items": {"type": "integer"}},
-         "frames_per_clip": {"type": "integer", "default": 2}}, "required": ["indices"]}},
+         "frames_per_clip": {"type": "integer", "default": 3},
+         "times": {"type": "array", "items": {"type": "number"}, "description": "optional exact source timestamps (when inspecting 1-2 clips)"}},
+         "required": ["indices"]}},
     {"name": "director_view_media",
      "description": "LOOK at any image or video the user gives (a path on this computer, or a YouTube / Shorts / Instagram "
                     "link for videos): an image is returned as is; a video returns frames at the given times or evenly "
@@ -2468,22 +2497,36 @@ DIRECTOR_TOOLS: List[Dict[str, Any]] = [
                     "index, source in/out seconds, speed and position. Read it before changing an existing edit.",
      "input_schema": {"type": "object", "properties": {"key": {"type": "string"}}, "required": ["key"]}},
     {"name": "director_build_timeline",
-     "description": "CUT the edit: builds a timeline from your own shot list, in order, saves it in the project and sends it "
-                    "to DaVinci Resolve / Premiere Pro / EDIUS. Each cut specifies EITHER clip (index from director_list_clips) "
-                    "OR file_path (a custom video/title/motion-graphic you rendered in AVF_WORK via run_code!), plus in / out "
-                    "in SOURCE seconds, optional speed_percent (50 = slow motion on high-fps clips) and role. Re-using a key "
-                    "replaces that timeline.",
+     "description": "CUT the edit: builds a studio-grade timeline from your own shot list with acting-only trim guard, "
+                    "audio-matched transitions, cinema video effects, automatic matched transition/FX stereo SFX track, and "
+                    "automatic color balancing, then saves it and sends it to DaVinci Resolve / Premiere Pro / EDIUS. "
+                    "Each cut specifies EITHER clip (index from director_list_clips) OR file_path (a custom video/title/motion-graphic "
+                    "rendered in AVF_WORK via run_code!), plus in / out in SOURCE seconds, optional speed_percent, transition, fx, sfx, and role.",
      "input_schema": {"type": "object", "properties": {
          "key": {"type": "string", "description": "teaser | highlight | full_film | reel | any short id"},
          "sequence_name": {"type": "string"},
          "aspect": {"type": "string", "enum": ["16:9", "9:16", "1:1", "4:5"], "default": "16:9"},
          "music": {"type": "string", "description": "song path for the music track ('' = none, omit = project song)"},
          "snap_to_beats": {"type": "boolean", "default": False, "description": "trim cuts so each lands on a beat"},
+         "color_balance": {"type": "string", "enum": ["auto_wedding", "cinematic_warm", "golden_hour", "royal_film", "clean_balance", "none"],
+                           "default": "auto_wedding", "description": "automatic exposure, white-balance & cinematic wedding color balance across clips"},
+         "auto_sfx": {"type": "boolean", "default": True,
+                      "description": "synthesize & attach a dedicated 48kHz stereo SFX track synced 1:1 to every transition, video FX, and song drop"},
+         "enforce_action_window": {"type": "boolean", "default": True,
+                                   "description": "automatically guard against pre-action waiting heads & idle tails when a clip has active subject movement"},
          "cuts": {"type": "array", "items": {"type": "object", "properties": {
              "clip": {"type": "integer", "description": "index from director_list_clips (omit when using file_path)"},
              "file_path": {"type": "string", "description": "absolute path to a custom rendered clip/title/graphic in AVF_WORK"},
              "in": {"type": "number"}, "out": {"type": "number"},
              "speed_percent": {"type": "integer", "default": 100}, "role": {"type": "string"},
+             "transition": {"type": "string", "enum": ["cut", "cross_dissolve", "dip_white", "dip_black", "whip_pan", "light_leak", "zoom_punch", "film_burn"],
+                            "default": "cut", "description": "transition entering this cut (auto-paired with matching audio SFX)"},
+             "transition_duration": {"type": "number", "default": 0.4, "description": "transition length in seconds (0.2-1.0)"},
+             "fx": {"type": "string", "enum": ["none", "slow_push_in", "slow_zoom_out", "beat_pulse", "golden_leak", "dreamy_halation", "warm_glow", "speed_ramp", "speed_ramp_out", "cinematic_slowmo", "fast_motion", "shutter_flash", "film_burn"],
+                    "default": "none", "description": "audio-matched cinematic video effect / speed ramp / slow-mo / fast-mo rendered cleanly with zero third-party plugins"},
+             "sfx": {"type": "string", "default": "auto",
+                     "description": "'auto' (matches transition + fx 1:1), 'none', or explicit cue: whoosh | whip_whoosh | zoom_whoosh | flash_shimmer | golden_shimmer | dissolve_swell | shutter_snap | drop_impact | speed_ramp_drop | riser | film_burn_whoosh"},
+             "allow_static": {"type": "boolean", "default": False, "description": "set true ONLY for intentional static decor/venue establishing shots"},
              "live_sound": {"type": "boolean", "description": "play this clip's own sound (vows, speech) and duck the music -18 dB"},
              "note": {"type": "string", "description": "why this shot (becomes a timeline marker)"}},
              "required": ["in", "out"]}},
@@ -2527,25 +2570,35 @@ DIRECTOR_TOOLS: List[Dict[str, Any]] = [
 DIRECTOR_NAMES = {t["name"] for t in DIRECTOR_TOOLS}
 
 DIRECTOR_GUIDE = (
-    "\n\nHOW YOU EDIT (exact Claude-Code senior film-editor workflow: understand, watch, draft, self-critique, refine):\n"
+    "\n\nHOW YOU EDIT (exact Claude-Code senior film-editor workflow: understand, watch, act-only cut, audio-sync FX+SFX, color balance, refine):\n"
     "1. Understand: director_project_overview, director_list_clips (tier A hero / B usable / C reject, native fps, ritual moment, "
-    "people, camera move, audio, usable action window). Listen to the song with director_analyze_audio (BPM, bars, sections, drops, "
-    "instrumental parts, audible end). Study every reference video/image visually with director_view_media. Check director_people "
-    "and director_vows for bride/groom roles and emotional spoken lines.\n"
-    "2. Watch real frames FIRST: call director_view_clips on candidate shots before locking them in. NEVER choose shots only from "
-    "file names or numeric scores — verify crisp focus, open eyes, authentic emotion, framing, and lighting.\n"
+    "people, camera move, audio, `act` active movement window, `has_act`, and 1s `motion` curve 0-100). Listen to the song with "
+    "director_analyze_audio (BPM, bars, sections, drops, instrumental parts, audible end). Study every reference video/image visually "
+    "with director_view_media. Check director_people and director_vows for bride/groom roles and emotional spoken lines.\n"
+    "2. Watch real frames FIRST & CUT ONLY ACTIVE MOVEMENT / ACTING (ZERO WAITING FRAMES!): call director_view_clips on candidate shots "
+    "before locking them in. NEVER choose shots blindly from filenames or scores — verify crisp focus, open eyes, genuine emotion, and "
+    "LIVE ACTOR/SUBJECT ACTION. ALWAYS cut strictly inside the active movement span where the bride, groom, actor, or subject is "
+    "actually performing (turning, smiling, looking, walking, sitting, dancing, garlanding, ritual hand motion). STRICTLY EXCLUDE "
+    "pre-action waiting-for-cue heads and post-action dead static tails (e.g., if a 10s clip only has movement from 2.5s to 7.5s, "
+    "use in=2.5, out=7.5 — NEVER include 0-2.5s waiting or 7.5-10s dead standing!). Skip purely static/dead clips unless intentionally needed for decor.\n"
     "3. Draft & Self-Critique: for wedding edits you can build a fast structural draft with director_auto_edit (editor='none'), "
-    "then inspect the draft with director_get_timeline + director_view_clips. Hunt down weak hooks, repeated angles, closed eyes, "
-    "wrong ritual order, or cuts that miss the musical drop.\n"
-    "4. Refine to studio quality: rebuild with director_build_timeline (exact source in/out inside each clip's usable window; "
-    "50% slow motion ONLY on high-fps clips >= 48 fps; shot-size contrast Wide -> Mid -> Close; snap_to_beats when music leads; "
-    "live_sound=true for emotional vows over instrumental parts; a short creative note per cut).\n"
-    "5. Code like Claude Code (run_code): Whenever custom animated titles, wedding name cards, motion-graphics scenes, "
-    "custom FFmpeg speed-ramps/effects, audio risers/mixes, or HyperFrames renders will elevate the edit, write and run a "
-    "clean Python script via run_code saving output MP4/PNG files inside AVF_WORK. Visually verify your rendered clip with "
-    "director_view_media(path=...), iterate if anything overlaps or looks dull, then drop that rendered clip straight onto "
-    "the timeline via director_build_timeline using file_path!\n"
-    "6. Finish in the editor with color/LUT, letterbox, markers, or titles, and end with a clear studio summary in the user's language (Hindi/Hinglish/English).\n"
+    "then inspect the draft with director_get_timeline + director_view_clips. Hunt down weak hooks, static waiting clips, repeated angles, "
+    "closed eyes, wrong ritual order, or cuts that miss the musical drop.\n"
+    "4. Audio-Matched Transitions, Cinema Video Effects, Matched SFX & Color Balance: NEVER deliver a plain edit that looks like raw clips "
+    "pasted onto an MP3! In director_build_timeline:\n"
+    "   - Set purposeful `transition` matched to the song (`cross_dissolve` / `light_leak` on romantic emotional swells; `whip_pan` / "
+    "`zoom_punch` / `dip_white` / `film_burn` on energetic hits/drops; crisp `cut` on steady beat rhythms). Keep `auto_sfx: true` so every "
+    "transition, video effect, and song drop gets frame-synced 48kHz stereo sound design (whooshes, golden shimmers, risers, shutter snaps, sub-bass impacts)!\n"
+    "   - Layer tasteful cinematic video `fx` on ~40-55% of hero shots matched to the music (`dreamy_halation` / `warm_glow` / `slow_push_in` "
+    "on romantic closeups, `golden_leak` on chorus swells, `speed_ramp` landing on major beat drops, `beat_pulse` / `shutter_flash` on high-energy beats).\n"
+    "   - Keep `color_balance` ON (`auto_wedding`, `golden_hour`, `cinematic_warm`, or `royal_film`) so exposure, white balance, and skin tones stay balanced across all clips!\n"
+    "   - DYNAMIC SPEED (SLOW-MO, FAST-MO & SPEED RAMPS): Use cinematic slow motion (`speed_percent: 50` or `fx: 'cinematic_slowmo'`) on emotional hero moments & melodic swells; use energetic fast motion (`speed_percent: 160-220` or `fx: 'fast_motion'`) on upbeat audio build-ups/dance bursts; use `speed_ramp` (fast->slow) on song drops and `speed_ramp_out` (slow->fast) to launch into energetic sections — all rendered cleanly for EDIUS, Premiere & Resolve with matched SFX! Maintain Wide -> Mid -> Close contrast; weave emotional vows (`live_sound=true`) over instrumental parts.\n"
+    "5. Code anything custom from the Prompt Box like Claude Code (run_code): If the user writes ANY extra or custom request in the "
+    "prompt box — animated Hindi/English wedding titles, name cards, split-screen, picture-in-picture, custom transitions, reverse clip, "
+    "film grain, black-and-white flash, custom FFmpeg filtergraphs, custom SFX/audio mixes, or HyperFrames HTML motion graphics — NEVER "
+    "say 'not supported'! Write and run a clean Python script via run_code saving output MP4/PNG/WAV files inside AVF_WORK, visually verify "
+    "the render with director_view_media, iterate until it looks studio-grade, then drop it straight onto the timeline via file_path!\n"
+    "6. Finish in the editor with balanced color/LUT, transitions, SFX track, and markers, and end with a clear studio summary in the user's language (Hindi/Hinglish/English).\n"
     "Footage paths the user writes in quotes are files on this computer - open them with your tools."
 )
 
@@ -2643,9 +2696,16 @@ def director_call(name: str, args: Dict[str, Any], job_id: str = "") -> Any:
         rows = []
         for i, c in clips[off:off + lim]:
             a, b = _dir_window(c)
+            act_a = round(float(c.get("action_start_seconds", a) or a), 2)
+            act_b = round(float(c.get("action_end_seconds", b) or b), 2)
+            if act_b <= act_a:
+                act_a, act_b = round(a, 2), round(b, 2)
             rows.append({"i": i, "file": os.path.basename(c.get("file_path", "")), "cam": c.get("camera", ""),
                          "len": round(float(c.get("duration") or 0), 2), "fps": round(float(c.get("native_fps") or 25.0), 1),
                          "use": [round(a, 2), round(b, 2)],
+                         "act": [act_a, act_b],
+                         "has_act": bool(c.get("has_subject_action", True)),
+                         "motion": (c.get("motion_curve") or [])[:24],
                          "peak": c.get("action_peak_seconds"), "shot": c.get("shot_type", ""),
                          "q": c.get("quality_score"), "ws": c.get("wedding_score"),
                          "moment": c.get("ai_moment") or c.get("moment") or "", "move": c.get("camera_move", ""),
@@ -2658,25 +2718,33 @@ def director_call(name: str, args: Dict[str, Any], job_id: str = "") -> Any:
     if name == "director_view_clips":
         _, data = _dir_project()
         analyzed = data.get("analyzed", [])
-        per = min(4, max(1, int(args.get("frames_per_clip") or 2)))
+        per = min(6, max(1, int(args.get("frames_per_clip") or 3)))
+        custom_times = [float(x) for x in (args.get("times") or [])][:8]
         blocks: List[Dict[str, Any]] = []
         for i in [int(x) for x in (args.get("indices") or [])][:16]:
             if not 0 <= i < len(analyzed):
                 blocks.append({"type": "text", "text": f"Clip {i}: no such clip."})
                 continue
             c = analyzed[i]
-            label = f"Clip {i} · {os.path.basename(c.get('file_path', ''))} · {c.get('camera', '')}"
+            act_a = float(c.get("action_start_seconds", 0) or 0)
+            act_b = float(c.get("action_end_seconds", c.get("duration") or 0) or 0)
+            has_act = bool(c.get("has_subject_action", True))
+            label = f"Clip {i} · {os.path.basename(c.get('file_path', ''))} · {c.get('camera', '')} · act=[{act_a:.1f}s-{act_b:.1f}s]"
             try:
                 if _dir_is_still(c):
                     from PIL import Image
                     with Image.open(c["file_path"]) as img:
                         blocks += _dir_jpeg(img.copy(), label + " (still image)")
                     continue
-                a, b = _dir_window(c)
-                times = [a + (b - a) * (k + 0.5) / per for k in range(per)]
+                if custom_times:
+                    times = custom_times
+                else:
+                    a, b = (act_a, act_b) if (has_act and act_b - act_a >= 0.8) else _dir_window(c)
+                    times = [a + (b - a) * (k + 0.5) / per for k in range(per)]
                 frames, _ = _dir_frames(c["file_path"], times)
                 for t, fr in frames:
-                    blocks += _dir_jpeg(fr, f"{label} @ {t}s")
+                    tag = "ACTION" if (has_act and act_a - 0.15 <= t <= act_b + 0.15) else "IDLE/STATIC"
+                    blocks += _dir_jpeg(fr, f"{label} @ {t}s [{tag}]")
                 if not frames:
                     blocks.append({"type": "text", "text": label + ": could not read frames."})
             except Exception as e:
@@ -2748,11 +2816,13 @@ def director_call(name: str, args: Dict[str, Any], job_id: str = "") -> Any:
         shots = []
         for c in plan.get("clips", []):
             fp = os.path.normpath(c.get("file_path") or "")
-            fps = fps_of.get(fp, 25.0)
-            shots.append({"clip": index_of.get(fp), "file": os.path.basename(fp),
+            src_fp = os.path.normpath(c.get("source_file_path") or fp)
+            fps = fps_of.get(src_fp, float(c.get("native_fps") or 25.0))
+            shots.append({"clip": index_of.get(src_fp, index_of.get(fp)), "file": os.path.basename(src_fp),
                           "in": round(c.get("in_frame", 0) / fps, 2), "out": round(c.get("out_frame", 0) / fps, 2),
-                          "speed_percent": c.get("speed_percent", 100), "at": c.get("timeline_start"),
-                          "len": c.get("duration"), "role": c.get("role", "")})
+                          "speed_percent": c.get("requested_speed_percent", c.get("speed_percent", 100)), "at": c.get("timeline_start"),
+                          "len": c.get("duration"), "role": c.get("role", ""),
+                          "transition": c.get("transition", "cut"), "fx": c.get("fx", "none")})
         return {"key": key, "name": plan.get("sequence_name"), "aspect": plan.get("aspect_ratio"),
                 "duration": plan.get("total_duration"), "music": plan.get("audio"), "shots": shots}
 
@@ -2760,7 +2830,10 @@ def director_call(name: str, args: Dict[str, Any], job_id: str = "") -> Any:
         _, data = _dir_project()
         analyzed = data.get("analyzed", [])
         key = re.sub(r"[^A-Za-z0-9_\-]", "_", str(args.get("key") or "ai_edit"))[:40]
-        entries, t, problems = [], 0.0, []
+        enforce_action = bool(args.get("enforce_action_window", True))
+        color_balance = str(args.get("color_balance") or "auto_wedding").strip().lower()
+        auto_sfx = bool(args.get("auto_sfx", True))
+        entries, t, problems, trimmed_to_action = [], 0.0, [], 0
         for n, cut in enumerate(args.get("cuts") or []):
             custom_fp = os.path.expanduser(str(cut.get("file_path") or "").strip().strip('"'))
             if custom_fp:
@@ -2793,16 +2866,46 @@ def director_call(name: str, args: Dict[str, Any], job_id: str = "") -> Any:
             else:
                 if dur > 0:
                     a, b = max(0.0, min(a, dur)), max(0.0, min(b, dur))
+                # Acting-only guard: strip pre-action waiting heads & idle post-action tails
+                if (
+                    enforce_action
+                    and not custom_fp
+                    and not cut.get("allow_static")
+                    and not cut.get("live_sound")
+                    and bool(c.get("has_subject_action"))
+                ):
+                    act_a = float(c.get("action_start_seconds") or 0.0)
+                    act_b = float(c.get("action_end_seconds") or dur)
+                    if act_b - act_a >= 1.2:
+                        req_len = max(0.8, b - a)
+                        shifted = False
+                        if a < act_a - 0.35:
+                            a = act_a
+                            b = min(act_b, a + req_len)
+                            shifted = True
+                        if b > act_b + 0.45:
+                            b = act_b
+                            a = max(act_a, min(a, b - min(req_len, act_b - act_a)))
+                            shifted = True
+                        if shifted:
+                            trimmed_to_action += 1
                 if b - a < 0.2:
                     label = custom_fp or f"clip {cut.get('clip')}"
                     problems.append(f"cut {n}: {label} in/out {cut.get('in')}-{cut.get('out')} is outside its {dur}s")
                     continue
             length = round((b - a) * 100.0 / speed, 3)
+            trans_kind = str(cut.get("transition") or "cut").strip().lower()
+            trans_dur = round(max(0.15, min(1.5, float(cut.get("transition_duration") or 0.4))), 2)
+            fx_kind = str(cut.get("fx") or "none").strip().lower()
+            sfx_kind = str(cut.get("sfx") or "auto").strip().lower()
             entries.append({"clip_name": os.path.basename(c.get("file_path", "")), "file_path": c.get("file_path"),
                             "timeline_start": round(t, 3), "timeline_end": round(t + length, 3),
                             "in_frame": int(round(a * fps)), "out_frame": int(round(b * fps)),
                             "in_seconds": round(a, 3), "out_seconds": round(b, 3), "duration": length,
+                            "native_fps": fps,
                             "shot_type": c.get("shot_type", "mid"), "role": cut.get("role") or "",
+                            "transition": trans_kind, "transition_duration": trans_dur,
+                            "fx": fx_kind, "sfx": sfx_kind,
                             "is_still": still, "speed": speed / 100.0, "speed_percent": speed,
                             "speed_label": f"{speed}%" + (" Slow-Mo (Optical Flow)" if speed < 100 else ""),
                             "retime_process": "Optical Flow" if speed != 100 else "Normal",
@@ -2821,16 +2924,76 @@ def director_call(name: str, args: Dict[str, Any], job_id: str = "") -> Any:
                                                                  "1:1": "1:1 (1080x1080)", "4:5": "4:5 (1080x1350)"}.get(aspect, aspect),
                 "sequence_name": (args.get("sequence_name") or f"Smart_AI_{key}_{time.strftime('%H%M%S')}")[:80],
                 "clips": entries, "clip_count": len(entries), "total_duration": round(t, 2), "edited_by": "Smart AI Director",
+                "color_balance": color_balance,
                 "duck_regions": [{"start": e["timeline_start"], "end": e["timeline_end"], "db": -18.0} for e in entries if e["duck_music"]]}
         music = args.get("music")
         music = data.get("audio", "") if music is None else os.path.expanduser(str(music).strip().strip('"'))
+        beat_times: List[float] = []
+        drop_times: List[float] = []
         if music and os.path.isfile(music):
             plan["audio"] = music
-            if args.get("snap_to_beats"):
+            try:
                 from packages.ai_engine.beat_analyzer import beat_analyzer
-                bt = beat_analyzer.analyze_audio(music, 25.0).get("beat_times") or []
-                moved = _snap_to_beats(plan, bt)
+                binfo = beat_analyzer.analyze_audio(music, 25.0)
+                beat_times = binfo.get("beat_times") or []
+                drop_times = binfo.get("drop_times") or []
+            except Exception:
+                beat_times, drop_times = [], []
+            if args.get("snap_to_beats") and beat_times:
+                moved = _snap_to_beats(plan, beat_times)
                 _log(job_id, f"  🎵 {moved} cuts locked to the beat", "info") if job_id else None
+
+        # 1. Audio-Synced Video FX + Automatic Color Balance (plugin-free, works in Resolve, Premiere & EDIUS!)
+        fx_rendered = 0
+        try:
+            from packages.ai_engine import cinematic_fx
+            if color_balance != "none":
+                lut_dir = os.path.join(code_work_dir(), "luts")
+                plan["color_lut_path"] = data.get("ref_lut_path") or cinematic_fx.ensure_wedding_balance_lut(lut_dir, color_balance)
+            has_any_fx = any(((e.get("fx") or "none") != "none") or (int(e.get("speed_percent") or 100) != 100) for e in entries)
+            editor_req = args.get("editor") or "project"
+            target_nle_eff = (data.get("target_nle") or "resolve") if editor_req == "project" else editor_req
+            # Render styled FX clips (and on concise edits <= 24 cuts for EDIUS/Premiere, balance color across all clips!)
+            render_all_color = bool(color_balance != "none" and len(entries) <= 24 and target_nle_eff in ("edius", "premiere", "both"))
+            if has_any_fx or render_all_color:
+                fx_dir = os.path.join(code_work_dir(), "fx_clips")
+                fx_rendered = cinematic_fx.render_timeline_fx_batch(
+                    entries,
+                    out_dir=fx_dir,
+                    color_preset=color_balance,
+                    aspect=aspect,
+                    fps=float(plan.get("fps") or 25.0),
+                    beat_times=beat_times,
+                    render_all_color_balance=render_all_color,
+                )
+                if fx_rendered:
+                    plan["total_duration"] = round(sum(float(e.get("duration") or 0.0) for e in entries), 2)
+                    plan["duck_regions"] = [{"start": e["timeline_start"], "end": e["timeline_end"], "db": -18.0} for e in entries if e["duck_music"]]
+                    _log(job_id, f"  ✨ Rendered {fx_rendered} audio-synced film FX & color-balanced clips", "info") if job_id else None
+        except Exception as e:
+            logger.debug(f"Cinematic FX pass note: {e}")
+
+        # 2. Synthesize & Mix Frame-Synced Stereo SFX Track (1:1 matched to every transition, video FX & song drop!)
+        sfx_count = 0
+        if auto_sfx:
+            try:
+                from packages.ai_engine import cinematic_sfx
+                cues = cinematic_sfx.plan_sfx_cues_from_entries(entries, drop_times=drop_times)
+                if cues:
+                    sfx_dir = os.path.join(code_work_dir(), "sfx")
+                    sfx_path = os.path.join(sfx_dir, f"SFX_{plan['sequence_name']}.wav")
+                    built_sfx = cinematic_sfx.build_sfx_track(cues, float(plan["total_duration"] or 0.0), sfx_path)
+                    if built_sfx:
+                        plan["sfx_track"] = built_sfx
+                        plan["sfx_count"] = len(cues)
+                        sfx_count = len(cues)
+                        _log(job_id, f"  🔊 Mixed {sfx_count} transition & beat-matched stereo SFX cues", "info") if job_id else None
+            except Exception as e:
+                logger.debug(f"Cinematic SFX pass note: {e}")
+
+        if trimmed_to_action and job_id:
+            _log(job_id, f"  🎯 Trimmed {trimmed_to_action} clips strictly to active acting/movement windows (removed waiting frames)", "info")
+
         if data.get("voiceover") and os.path.isfile(str(data.get("voiceover"))):
             plan["voiceover"] = data["voiceover"]
             plan["voiceover_duration"] = float(data.get("voiceover_duration") or 0)
@@ -2848,10 +3011,14 @@ def director_call(name: str, args: Dict[str, Any], job_id: str = "") -> Any:
         if target != "none":
             res = _export_plans(job_id or _new_job(), {key: plan}, target, plan.get("audio", ""), markers=markers,
                                 project_name=data.get("project_name") or "AI_Project")
-            if data.get("ref_lut_path") and target in ("resolve", "both") and resolve_adapter.is_connected():
-                resolve_adapter.apply_lut_to_timeline(data["ref_lut_path"])
+            lut_to_apply = data.get("ref_lut_path") or plan.get("color_lut_path")
+            if lut_to_apply and target in ("resolve", "both") and resolve_adapter.is_connected():
+                resolve_adapter.apply_lut_to_timeline(lut_to_apply)
         return {"built": plan["sequence_name"], "shots": len(entries), "duration": plan["total_duration"],
-                "beat_synced": bool(plan.get("beat_synced")), "editor": target, "plan_file": saved,
+                "beat_synced": bool(plan.get("beat_synced")), "fx_rendered": fx_rendered,
+                "sfx_cues": sfx_count, "sfx_track": plan.get("sfx_track", ""),
+                "color_balance": color_balance, "trimmed_to_action": trimmed_to_action,
+                "editor": target, "plan_file": saved,
                 "in_resolve": res.get("timelines_created", []), "premiere_xmls": res.get("premiere_xmls", []),
                 "edius_xmls": res.get("edius_xmls", []), "skipped": problems}
 
@@ -3208,8 +3375,8 @@ RUN_CODE_TOOL = {
                    "engine — just like Claude Code working inside the repo! Use it for custom animated titles, motion-graphics "
                    "scenes, HyperFrames/Pillow/FFmpeg renders, speed-ramps, audio mixing/SFX, deep footage/beat inspection, "
                    "or custom NLE scripts. Full libraries & repo packages are importable: numpy, cv2, PIL, librosa, soundfile, "
-                   "packages.ai_engine (motion_ad, image_motion, beat_analyzer, color_transfer_engine, story_planner, ai_audio, "
-                   "fcp_xml), packages.hyperframes_engine.hyperframes_service, packages.core_resolve, core_premiere, core_edius. "
+                   "packages.ai_engine (cinematic_fx, cinematic_sfx, motion_ad, image_motion, beat_analyzer, color_transfer_engine, "
+                   "story_planner, ai_audio, fcp_xml), packages.hyperframes_engine.hyperframes_service, packages.core_resolve, core_premiere, core_edius. "
                    "Environment: AVF_WORK (save all new renders here — then inspect them with director_view_media and place them "
                    "on the timeline via director_build_timeline using file_path!), AVF_OUTPUT, AVF_PROJECT (last_plan.json), "
                    "AVF_FOOTAGE (read-only), AVF_FFMPEG. Never modify original footage. Print results to stdout.",
@@ -3242,6 +3409,7 @@ def assistant_job(job_id: str, text: str) -> None:
             reply = cloud_ai_client.assistant_turn(
                 ASSISTANT_HISTORY, text, _assistant_tools(), _assistant_execute(job_id),
                 on_event=lambda kind, msg: _log(job_id, f"Running {msg}…" if kind == "tool" else msg, "info"),
+                max_steps=100,
                 system_extra=DIRECTOR_GUIDE,
             )
             with JOBS_LOCK:

@@ -704,7 +704,7 @@ class PremiereAdapter:
         Supports multi-track video (V1 A-Roll + V2 B-Roll Cutaways) and dual audio tracks.
         """
         import xml.etree.ElementTree as ET
-        from packages.ai_engine.fcp_xml import at_timebase
+        from packages.ai_engine.fcp_xml import at_timebase, append_transition_item
 
         clips = at_timebase(clips, fps, sequential=True)  # e.g. 50 fps footage on a 25 fps sequence
         broll_clips = at_timebase(broll_clips or [], fps)
@@ -753,6 +753,13 @@ class PremiereAdapter:
             in_frame = int(clip.get("in_frame", 0))
             out_frame = int(clip.get("out_frame", in_frame + int(fps * 3)))
             dur_frames = max(out_frame - in_frame, 1)
+
+            # Native FCP7 XML transition entering this clip (Cross Dissolve / Dip to White / Dip to Black)
+            trans_kind = str(clip.get("transition") or "cut").strip().lower()
+            if idx > 1 and trans_kind not in ("", "cut", "none"):
+                trans_sec = float(clip.get("transition_duration") or 0.4)
+                trans_f = max(4, min(int(round(trans_sec * fps)), dur_frames // 2))
+                append_transition_item(vtrack, trans_kind, curr_frame, trans_f, int(fps), "FALSE")
 
             clipitem = ET.SubElement(vtrack, "clipitem", id=f"clipitem-v-{idx}")
             ET.SubElement(clipitem, "name").text = os.path.basename(file_path)

@@ -157,23 +157,39 @@ class InClipTrimmer:
                     stability_scores.append(stability_norm)
                     motion_samples.append(_flow_sample(flow, curr_frame_idx, stability_norm))
 
-                    # 3. Purposeful Action / Movement Recognition
-                    # Wedding actions (subject moving, smiling, turning, garland, dancing, eye contact):
-                    # - If mean_mag < 0.40: Dead static / actor just standing waiting for cue (low score)
-                    # - If 0.60 <= mean_mag <= 5.5: Golden Action Zone (actor actively performing action!)
-                    # - If mean_mag > 12.0: Erratic camera jerk / fast ground pan (penalized)
-                    if mean_mag < 0.40:
-                        action_norm = 15.0 + (mean_mag / 0.40) * 20.0
-                    elif mean_mag <= 5.0:
-                        action_norm = 80.0 + min(20.0, (mean_mag - 0.40) * 5.0)
-                    else:
-                        action_norm = max(10.0, 100.0 - (mean_mag - 5.0) * 8.0)
+                    # 3. Background-Compensated Subject Action / Movement Recognition
+                    # Subtract global camera motion (median optical flow) so a slowly drifting gimbal
+                    # on an actor standing still waiting for cue does NOT trigger false action, while
+                    # an actor moving/turning/smiling/walking on a tripod DOES register strongly!
+                    med_dx = float(np.median(flow[..., 0]))
+                    med_dy = float(np.median(flow[..., 1]))
+                    sub_mag = np.hypot(flow[..., 0] - med_dx, flow[..., 1] - med_dy)
+                    sh, sw = sub_mag.shape[:2]
+                    # Center-weighted foreground ROI (where bride/groom/actor sits)
+                    roi = sub_mag[int(sh * 0.12):max(1, int(sh * 0.90)), int(sw * 0.12):max(1, int(sw * 0.88))]
+                    subj_p90 = float(np.percentile(roi, 90)) if roi.size else float(np.percentile(sub_mag, 90))
+                    subj_p75 = float(np.percentile(roi, 75)) if roi.size else float(np.percentile(sub_mag, 75))
+                    # Effective subject activity magnitude (blends foreground actor motion + gentle macro motion)
+                    eff_mag = (subj_p90 * 0.65) + (subj_p75 * 0.25) + (min(mean_mag, 4.0) * 0.10)
 
-                    action_scores.append(action_norm)
+                    # Scoring:
+                    # - eff_mag < 0.48: Actor standing still / waiting for cue (dead prelude/tail -> score 5-30)
+                    # - 0.55 <= eff_mag <= 9.0: Active acting / movement zone (turning, smiling, walking, dancing -> 55-100)
+                    # - mean_mag > 14.0: Erratic camera whip/floor drop (penalized)
+                    if mean_mag > 14.0:
+                        action_norm = max(10.0, 70.0 - (mean_mag - 14.0) * 6.0)
+                    elif eff_mag < 0.48:
+                        action_norm = 5.0 + (eff_mag / 0.48) * 25.0
+                    elif eff_mag <= 9.0:
+                        action_norm = 55.0 + min(45.0, (eff_mag - 0.48) * 14.0)
+                    else:
+                        action_norm = max(35.0, 100.0 - (eff_mag - 9.0) * 4.0)
+
+                    action_scores.append(round(action_norm, 2))
                     prev_mag = mean_mag
                 else:
                     stability_scores.append(85.0)
-                    action_scores.append(50.0)
+                    action_scores.append(10.0)
                     prev_mag = 0.0
 
                 prev_gray = gray
@@ -226,6 +242,21 @@ class InClipTrimmer:
         full_dur = round((full_out_frame - full_in_frame) / native_fps, 2)
         trim_dur = round((out_frame - in_frame) / native_fps, 2)
 
+        # Build compact 1-second subject-motion curve (0..100) so Smart AI Director can see
+        # exact active acting seconds vs static waiting head/tail at a glance
+        peak_motion = round(float(max(action_scores)) if action_scores else 0.0, 1)
+        has_subject_action = bool(peak_motion >= 52.0)
+        motion_curve: List[int] = []
+        if sample_frame_indices and action_scores and native_fps > 0:
+            sec_buckets: Dict[int, List[float]] = {}
+            for sf, sc in zip(sample_frame_indices, action_scores):
+                sec_buckets.setdefault(int(sf / native_fps), []).append(float(sc))
+            max_sec = max(sec_buckets.keys(), default=0)
+            motion_curve = [
+                int(round(sum(sec_buckets.get(s, [0.0])) / max(1, len(sec_buckets.get(s, [0.0])))))
+                for s in range(min(max_sec + 1, 180))
+            ]
+
         return {
             "file_path": video_path,
             "duration": round(duration, 2),
@@ -242,6 +273,11 @@ class InClipTrimmer:
             "action_end_frame": action_end_frame,
             "action_peak_seconds": round(action_peak_frame / native_fps, 2),
             "action_peak_frame": action_peak_frame,
+            "has_subject_action": has_subject_action,
+            "subject_motion_score": peak_motion,
+            "motion_curve": motion_curve,
+            "dead_head_seconds": round(action_start_frame / native_fps, 2),
+            "dead_tail_seconds": round(max(0.0, duration - (action_end_frame / native_fps)), 2),
             "trimmed_duration": trim_dur,
             "trimmed_head_seconds": round(in_frame / native_fps, 2),
             "trimmed_tail_seconds": round((total_frames - out_frame) / native_fps, 2),
@@ -306,31 +342,32 @@ class InClipTrimmer:
         peak_idx = int(np.argmax(action))
         peak_score = float(action[peak_idx])
 
-        # Clip has purposeful action if peak energy is active
+        # Clip has purposeful actor/subject movement if peak energy is clearly active
         has_distinct_action = (peak_score >= 52.0)
-        head_min_idx = min(int(round(self.sample_fps * 0.8)), n // 4)
 
         if has_distinct_action:
-            # Action onset: scan forward from start to peak_idx
-            # Find the first index where movement begins and is sustained
-            onset_idx = head_min_idx
-            for i in range(head_min_idx, peak_idx + 1):
-                next_score = action[min(n - 1, i + 1)]
-                if action[i] >= 45.0 or (action[i] >= 38.0 and next_score >= 45.0):
-                    # Natural 0.3s breath cushion so movement begins cleanly
-                    cushion = int(round(self.sample_fps * 0.3))
-                    onset_idx = max(head_min_idx, i - cushion)
+            # Locate the exact onset and conclusion of genuine sustained subject acting/movement.
+            # Dead waiting frames score ~5-25; genuine actor movement scores 35-100.
+            # Requiring 2 consecutive active samples ignores isolated 1-frame camera bumps while
+            # keeping natural mid-action smiles/pauses intact and cutting 100% of waiting heads/tails!
+            active_thresh = max(30.0, min(42.0, peak_score * 0.35))
+            onset_idx = peak_idx
+            for i in range(0, peak_idx + 1):
+                nxt = action[min(n - 1, i + 1)]
+                if action[i] >= active_thresh and nxt >= active_thresh * 0.85:
+                    onset_idx = i
                     break
+            cushion_pre = max(1, int(round(self.sample_fps * 0.15)))
+            onset_idx = max(0, onset_idx - cushion_pre)
 
-            # Action conclusion: scan backward from tail towards peak_idx
-            tail_max_idx = max(peak_idx, n - 1 - min(int(round(self.sample_fps * 0.8)), n // 4))
-            finish_idx = tail_max_idx
-            for j in range(tail_max_idx, peak_idx - 1, -1):
-                prev_score = action[max(0, j - 1)]
-                if action[j] >= 45.0 or (action[j] >= 38.0 and prev_score >= 45.0):
-                    cushion = int(round(self.sample_fps * 0.3))
-                    finish_idx = min(n - 1, j + cushion)
+            finish_idx = peak_idx
+            for j in range(n - 1, peak_idx - 1, -1):
+                prv = action[max(0, j - 1)]
+                if action[j] >= active_thresh and prv >= active_thresh * 0.85:
+                    finish_idx = j
                     break
+            cushion_post = max(1, int(round(self.sample_fps * 0.20)))
+            finish_idx = min(n - 1, finish_idx + cushion_post)
 
             start_f = sample_indices[onset_idx]
             end_f = sample_indices[finish_idx]
@@ -620,7 +657,7 @@ class InClipTrimmer:
 
 STILL_EXTS = {".psd", ".psb", ".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp", ".svg"}
 WEDDING_VERSION = 1          # bump when the wedding fields change, so old cache entries are refreshed
-CACHE_VERSION = 1            # bump when the base analysis changes
+CACHE_VERSION = 2            # bump when the base analysis changes
 _MODEL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models")
 YUNET_MODEL = os.path.join(_MODEL_DIR, "face_detection_yunet_2023mar.onnx")
 

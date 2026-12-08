@@ -1133,19 +1133,6 @@ def wedding_job(job_id: str, folder: str, audio_path: str, formats: List[str], t
         else:
             _log(job_id, f"Found {len(videos)} video clip(s) and {len(images)} graphic/PSD asset(s) ({scan['total_gb']} GB).")
 
-        ai_creative_plan = None
-        if is_premium:
-            try:
-                _log(job_id, f"🧠 Claude AI Creative Director: Designing intelligent editing plan & motion storyboard for \"{instructions or 'Smart Cinematic Edit'}\"...", "info")
-                assets_summary = [{"file_name": os.path.basename(vp), "type": "psd" if vp.endswith((".psd", ".psb")) else "image" if vp.endswith((".png", ".jpg", ".jpeg", ".webp")) else "video"} for vp in raw_clips]
-                ai_creative_plan = cloud_ai_client.generate_creative_plan(assets_summary, instructions, ref_video, mode)
-                if ai_creative_plan:
-                    _log(job_id, f"💡 Claude AI Blueprint: {ai_creative_plan.get('title')} ({ai_creative_plan.get('creative_style')})", "info")
-                    if ai_creative_plan.get("director_note"):
-                        _log(job_id, f"📝 Claude AI Director Advice: {ai_creative_plan.get('director_note')}", "info")
-            except Exception as e:
-                _log(job_id, f"Claude AI Creative Plan note: {e}", "warning")
-
         # 1. Analyse every clip (Same-Day mode: quick analysis, fewer frames sampled)
         quick = mode == "wedding" and (same_day or "same_day" in formats)
         if quick and "same_day" not in formats:
@@ -1337,40 +1324,114 @@ def wedding_job(job_id: str, folder: str, audio_path: str, formats: List[str], t
         is_square = p_directives.get("is_square") or p_directives.get("aspect_ratio") == "1:1 (1080x1080)"
         target_aspect = "1:1 (1080x1080)" if is_square else "9:16 (1080x1920)"
 
-        # 3. Story plans tailored by workflow mode
-        plans = {}
+        # 3. Build timelines:
+        #    When Smart AI (Premium) is ON -> BYPASS rigid rule-based templates and run the
+        #    FULL Claude-Code Autonomous Director Agent (looks at real frames, studies reference,
+        #    listens to song beats/drops, checks vows/people, drafts, self-critiques, refines cut-by-cut!).
+        #    Local/Free mode (or any format Claude didn't build) uses the fast offline Story Director.
+        plans: Dict[str, Dict[str, Any]] = {}
+        director_built_keys: set = set()
+        director_exported_keys: set = set()
+        director_reply = ""
+
+        # Prepare archival multi-cam / full-film / synced-takes tracks upfront (no need for Claude to cut 2-hour raw footage by hand)
+        if mode == "wedding" and "full_film" in formats:
+            if multicam:
+                plans["full_film"] = multicam_sync.plan_multicam_tracks(analyzed)
+                plans["multicam_edit"] = multicam_sync.plan_multicam_film(analyzed)
+                plans["multicam_edit"]["sequence_name"] = "04_Multicam_Auto_Edit"
+                _log(job_id, f"  Full Film: each camera on its own track (V1–V{len(plans['full_film']['tracks'])}), "
+                             "all footage kept and lined up in time. 04_Multicam_Auto_Edit switches between them.", "info")
+            else:
+                plans["full_film"] = story_planner.plan_full_film(analyzed, instructions=instructions)
+        if audio_synced_plan:
+            plans["audio_synced"] = audio_synced_plan
+
+        os.makedirs(OUTPUT_DIR, exist_ok=True)
+        plan_file = os.path.join(OUTPUT_DIR, f"{mode}_plan_{time.strftime('%Y%m%d_%H%M%S')}.json")
+        saved_plan_data = {
+            "folder": folder,
+            "project_name": os.path.basename(folder.rstrip("/\\")),
+            "audio": audio_path,
+            "voiceover": voice_path,
+            "voiceover_duration": voice_seconds,
+            "mode": mode,
+            "ref_video": ref_video,
+            "ref_lut_path": ref_lut_path,
+            "instructions": instructions,
+            "analyzed": analyzed,
+            "plans": plans,
+            "target_nle": target_nle,
+            "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        }
+
+        if is_premium and not quick and cloud_ai_client.get_status().get("available"):
+            # Save full analysed project so Claude-Code Director tools can read & build on it directly
+            for _pf in (plan_file, os.path.join(OUTPUT_DIR, "last_plan.json")):
+                with open(_pf, "w", encoding="utf-8") as f:
+                    json.dump(saved_plan_data, f, indent=2, default=str)
+
+            desired_specs = _desired_director_formats(mode, formats, is_motion_graphics, is_square, instructions)
+            if desired_specs:
+                if not credit_used:
+                    credit_used = _use_credit(job_id, os.path.basename(folder))
+                _log(job_id, "🧠 Smart AI Director (Claude-Code Engine · xhigh reasoning) is taking full creative control…", "info")
+                director_built_keys, director_exported_keys, director_reply = _run_claude_code_director_build(
+                    job_id=job_id,
+                    mode=mode,
+                    desired_specs=desired_specs,
+                    target_nle=target_nle,
+                    audio_path=audio_path,
+                    music_info=music_info,
+                    ref_video=ref_video,
+                    ref_lut_path=ref_lut_path,
+                    voice_path=voice_path,
+                    instructions=instructions,
+                    is_motion_graphics=is_motion_graphics,
+                )
+                # Reload Claude's hand-crafted timelines from last_plan.json
+                try:
+                    with open(os.path.join(OUTPUT_DIR, "last_plan.json"), "r", encoding="utf-8") as f:
+                        latest_data = json.load(f)
+                    for k, v in (latest_data.get("plans") or {}).items():
+                        if isinstance(v, dict) and (v.get("clips") or v.get("tracks")):
+                            plans[k] = v
+                except Exception as e:
+                    _log(job_id, f"Note reading Claude Director timelines: {e}", "warning")
+
+        # Fill in any formats not built by Claude-Code Director (also the standard path for Local/Free/Same-Day)
         if mode == "reels":
-            if "teaser" in formats:
+            if "teaser" in formats and "teaser" not in plans:
                 p = story_planner.plan_teaser(analyzed, target_duration=45.0, is_vertical=(not is_square), instructions=instructions, ref_video_path=ref_video, beat_times=beat_times)
                 p["sequence_name"] = f"01_Ad_{'Square_1x1' if is_square else 'Reel_9x16'}"
                 p["aspect_ratio"] = target_aspect
                 plans["teaser"] = p
-            if "highlight" in formats:
+            if "highlight" in formats and "highlight" not in plans:
                 p = story_planner.plan_teaser(analyzed, target_duration=30.0, is_vertical=(not is_square), instructions=instructions, ref_video_path=ref_video, beat_times=beat_times)
                 p["sequence_name"] = f"02_Ad_{'Square_30s_1x1' if is_square else 'Shorts_30s'}"
                 p["aspect_ratio"] = target_aspect
                 plans["highlight"] = p
         elif mode == "youtube":
-            if "teaser" in formats or "highlight" in formats:
+            if ("teaser" in formats or "highlight" in formats) and "highlight" not in plans:
                 p = story_planner.plan_highlight(analyzed, beat_times=beat_times, target_duration=360.0, instructions=instructions, ref_video_path=ref_video)
                 p["sequence_name"] = "01_YouTube_Main_Edit"
                 plans["highlight"] = p
-            if "full_film" in formats:
+            if "full_film" in formats and "teaser" not in plans:
                 p = story_planner.plan_teaser(analyzed, target_duration=60.0, is_vertical=True, instructions=instructions, ref_video_path=ref_video, beat_times=beat_times)
                 p["sequence_name"] = "02_YouTube_Shorts_Highlights"
                 p["aspect_ratio"] = "9:16 (1080x1920)"
                 plans["teaser"] = p
         elif mode == "music_video":
-            if "teaser" in formats or "highlight" in formats:
+            if ("teaser" in formats or "highlight" in formats) and "highlight" not in plans:
                 p = story_planner.plan_highlight(analyzed, beat_times=beat_times, target_duration=180.0, instructions=instructions, ref_video_path=ref_video)
                 p["sequence_name"] = "01_Music_Video_Cut"
                 plans["highlight"] = p
-            if "full_film" in formats:
+            if "full_film" in formats and "teaser" not in plans:
                 p = story_planner.plan_teaser(analyzed, target_duration=60.0, is_vertical=False, instructions=instructions, ref_video_path=ref_video, beat_times=beat_times)
                 p["sequence_name"] = "02_Cinematic_Mood_Montage"
                 plans["teaser"] = p
         elif mode == "custom" or is_motion_graphics:
-            if "highlight" in formats or "teaser" in formats:
+            if ("highlight" in formats or "teaser" in formats) and "highlight" not in plans:
                 p = story_planner.plan_voiceover_motion_graphics(
                     analyzed, audio_path=audio_path, instructions=instructions,
                     ref_video_path=ref_video, is_vertical=(not is_square)
@@ -1378,7 +1439,7 @@ def wedding_job(job_id: str, folder: str, audio_path: str, formats: List[str], t
                 p["sequence_name"] = f"01_Custom_Motion_Graphics_{'1x1' if is_square else ('9x16' if (not is_square and 'reel' in instructions.lower()) else '16x9')}"
                 p["aspect_ratio"] = target_aspect
                 plans["highlight"] = p
-            if "teaser" in formats and "highlight" in formats:
+            if "teaser" in formats and "highlight" in formats and "teaser" not in plans:
                 p2 = story_planner.plan_voiceover_motion_graphics(
                     analyzed, audio_path=audio_path, instructions=instructions,
                     ref_video_path=ref_video, is_vertical=(not is_square), target_duration=30.0
@@ -1386,9 +1447,10 @@ def wedding_job(job_id: str, folder: str, audio_path: str, formats: List[str], t
                 p2["sequence_name"] = f"02_Short_Ad_30s_{'1x1' if is_square else '9x16'}"
                 p2["aspect_ratio"] = target_aspect
                 plans["teaser"] = p2
-        else:  # Default: wedding — Story Director (Edit Plan + Assembler, "why chosen" marker on every cut)
+        else:  # Default: wedding — Story Director fallback for any format not built by Claude Director
+            missing_wedding = [f for f in formats if f in ("teaser", "highlight", "reel", "same_day") and f not in plans]
             edit_plans: Dict[str, Any] = {}
-            if is_premium and not quick and ("teaser" in formats or "highlight" in formats):
+            if is_premium and not quick and any(f in missing_wedding for f in ("teaser", "highlight")):
                 try:
                     _log(job_id, "🎬 Smart AI is planning the story of this wedding…", "info")
                     edit_plans = cloud_ai_client.plan_wedding_story(_footage_summary(analyzed), 60.0, 240.0, instructions)
@@ -1399,115 +1461,38 @@ def wedding_job(job_id: str, folder: str, audio_path: str, formats: List[str], t
                             _log(job_id, f"  📝 {ep['director_note']}", "info")
                 except Exception as e:
                     _log(job_id, f"Story plan from the built-in wedding template ({e})", "warning")
-            if "teaser" in formats:
+            if "teaser" in missing_wedding:
                 plans["teaser"] = story_planner.plan_teaser(analyzed, instructions=instructions, ref_video_path=ref_video, beat_times=beat_times,
                                                             story_mode="wedding", edit_plan=edit_plans.get("teaser"), music_info=music_info)
-            if "highlight" in formats:
+            if "highlight" in missing_wedding:
                 plans["highlight"] = story_planner.plan_highlight(
                     analyzed, beat_times=beat_times, ref_video_path=ref_video, instructions=instructions,
                     story_mode="wedding", edit_plan=edit_plans.get("highlight"), music_info=music_info
                 )
-            if "reel" in formats:
+            if "reel" in missing_wedding:
                 plans["reel"] = story_planner.plan_reel(analyzed, beat_times=beat_times, instructions=instructions,
                                                         ref_video_path=ref_video, music_info=music_info)
-            if "same_day" in formats:
+            if "same_day" in missing_wedding:
                 plans["same_day"] = story_planner.plan_same_day_edit(analyzed, beat_times=beat_times, instructions=instructions,
                                                                      ref_video_path=ref_video, music_info=music_info)
-            if "full_film" in formats:
-                if multicam:
-                    plans["full_film"] = multicam_sync.plan_multicam_tracks(analyzed)
-                    plans["multicam_edit"] = multicam_sync.plan_multicam_film(analyzed)
-                    plans["multicam_edit"]["sequence_name"] = "04_Multicam_Auto_Edit"
-                    _log(job_id, f"  Full Film: each camera on its own track (V1–V{len(plans['full_film']['tracks'])}), "
-                                 "all footage kept and lined up in time. 04_Multicam_Auto_Edit switches between them.", "info")
-                else:
-                    plans["full_film"] = story_planner.plan_full_film(analyzed, instructions=instructions)
-
-        # 3.2. Apply Smart AI Creative Director Storyboard if generated
-        if ai_creative_plan and ai_creative_plan.get("storyboard"):
-            sb = ai_creative_plan["storyboard"]
-            _log(job_id, f"🎬 Applying Claude AI Director Storyboard: {len(sb)} scenes organized with viral hooks & roles...", "info")
-
-            voice_cuts = []
-            if audio_path and os.path.isfile(audio_path):
-                try:
-                    import soundfile as sf
-                    a_info = sf.info(audio_path)
-                    a_dur = float(a_info.duration)
-                    if a_dur > 0:
-                        voice_cuts = story_planner._detect_voice_pauses(audio_path, len(sb), a_dur)
-                        if not voice_cuts or len(voice_cuts) < len(sb) + 1:
-                            seg = a_dur / max(1, len(sb))
-                            voice_cuts = [round(i * seg, 3) for i in range(len(sb) + 1)]
-                        _log(job_id, f"🎙️ Audio Speech Sync: Voiceover ({a_dur:.1f}s) partitioned across {len(sb)} motion graphic scenes!", "info")
-                except Exception:
-                    pass
-
-            for plan_key in ("teaser", "highlight"):
-                if plan_key not in plans or not plans[plan_key].get("clips"):
-                    continue
-                p = plans[plan_key]
-                ordered_clips = []
-                for i, scene in enumerate(sb):
-                    idx = scene.get("asset_index", 0)
-                    if 0 <= idx < len(analyzed):
-                        orig = analyzed[idx]
-                        clip_copy = dict(orig)
-                        role = scene.get("scene_role", "Scene")
-                        hook = scene.get("text_hook", "")
-                        effect = scene.get("motion_effect", "Ken Burns Pan-Zoom")
-                        clip_copy["role"] = role
-                        clip_copy["text_hook"] = hook
-                        clip_copy["motion_effect"] = effect
-                        clip_copy["speed_label"] = f"AI Director: {role} ({effect})"
-                        clip_copy["clip_name"] = f"[{role.upper()}] {os.path.basename(orig['file_path'])}"
-                        if voice_cuts and i < len(voice_cuts) - 1:
-                            dur = max(0.5, round(voice_cuts[i+1] - voice_cuts[i], 3))
-                        else:
-                            dur = float(scene.get("duration_seconds") or 3.0)
-                        clip_copy["duration"] = dur
-                        clip_copy["trimmed_duration"] = dur
-                        clip_copy["out_seconds"] = dur
-                        clip_copy["out_frame"] = int(dur * float(orig.get("native_fps") or 25.0))
-                        ordered_clips.append(clip_copy)
-                if ordered_clips:
-                    t = 0.0
-                    for c in ordered_clips:
-                        c["timeline_start"] = round(t, 3)
-                        t += c["duration"]
-                        c["timeline_end"] = round(t, 3)
-                    p["clips"] = ordered_clips
-                    p["clip_count"] = len(ordered_clips)
-                    p["total_duration"] = round(t, 3)
-                    title_slug = "".join(c if c.isalnum() else "_" for c in (ai_creative_plan.get("title") or "Creative_Ad"))
-                    p["sequence_name"] = f"01_SmartAI_{title_slug[:30]}"
-                    p["creative_style"] = ai_creative_plan.get("creative_style")
-                    p["director_note"] = ai_creative_plan.get("director_note")
-                    if is_square:
-                        p["aspect_ratio"] = "1:1 (1080x1080)"
-                    _log(job_id, f"  ★ Smart AI Timeline ready: {p['sequence_name']} ({len(ordered_clips)} scenes, {p['total_duration']}s, {p.get('aspect_ratio', '16:9')})", "info")
-                    break
-
-        if audio_synced_plan:
-            plans["audio_synced"] = audio_synced_plan
 
         for key, p in plans.items():
             if p.get("tracks"):
                 continue
-            if audio_path and os.path.isfile(audio_path) and key in ("teaser", "highlight"):
+            if audio_path and os.path.isfile(audio_path) and key in ("teaser", "highlight", "reel", "same_day") and not p.get("audio"):
                 p["audio"] = audio_path  # music bed under the edit
-            if voice_path and key in ("teaser", "highlight"):
+            if voice_path and key in ("teaser", "highlight") and not p.get("voiceover"):
                 p["voiceover"], p["voiceover_duration"] = voice_path, voice_seconds
 
-        # YouTube, Music Video and Reels: the music leads - every cut lands on a beat
+        # YouTube, Music Video and Reels: snap non-Claude rule-based cuts to beats
         if mode in ("youtube", "music_video", "reels"):
             if beat_times:
-                for p in plans.values():
-                    if p.get("tracks"):
-                        continue  # synced takes keep their real (song) positions
+                for k, p in plans.items():
+                    if p.get("tracks") or k in director_built_keys:
+                        continue  # synced takes & Claude-crafted cuts keep their exact timing
                     n = _snap_to_beats(p, beat_times)
                     _log(job_id, f"  🎵 {p.get('sequence_name')}: {n} cuts placed on the beat", "info")
-            else:
+            elif not director_built_keys:
                 _log(job_id, "Add a song in AI Studio to cut this edit on the beat.", "warning")
 
         # 3.5. Every editor gets the same arrangement as the DaVinci Resolve timeline, which has no
@@ -1519,25 +1504,12 @@ def wedding_job(job_id: str, folder: str, audio_path: str, formats: List[str], t
             _log(job_id, f"Planned {p.get('sequence_name')}: {p.get('clip_count', len(p.get('clips', [])))} clips "
                          f"(+ {len(p.get('broll_clips', []))} B-roll), "
                          f"{p.get('total_duration', 0)}s ({p.get('aspect_ratio', '16:9')})")
-        _progress(job_id, 80)
+        _progress(job_id, 88)
 
-        # 4. Save plan to disk (free plan: only after the server has counted the project)
+        # 4. Save final plan to disk (free plan: only after the server has counted the project)
         _claim_free_project(job_id, f"{mode.replace('_', ' ').title()}: {os.path.basename(folder)}")
-        os.makedirs(OUTPUT_DIR, exist_ok=True)
-        plan_file = os.path.join(OUTPUT_DIR, f"{mode}_plan_{time.strftime('%Y%m%d_%H%M%S')}.json")
-        saved_plan_data = {
-            "folder": folder,
-            "project_name": os.path.basename(folder.rstrip("/\\")),
-            "audio": audio_path,
-            "mode": mode,
-            "ref_video": ref_video,
-            "ref_lut_path": ref_lut_path,
-            "instructions": instructions,
-            "analyzed": analyzed,
-            "plans": plans,
-            "target_nle": target_nle,
-            "created_at": time.strftime("%Y-%m-%d %H:%M:%S")
-        }
+        saved_plan_data["plans"] = plans
+        saved_plan_data["created_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
         with open(plan_file, "w", encoding="utf-8") as f:
             json.dump(saved_plan_data, f, indent=2, default=str)
         try:
@@ -1555,10 +1527,19 @@ def wedding_job(job_id: str, folder: str, audio_path: str, formats: List[str], t
                     _log(job_id, f"  📝 Captions: {os.path.basename(p['captions_srt'])}", "info")
                 except Exception as e:
                     _log(job_id, f"Captions not written: {e}", "warning")
-        why_markers = {k: p["markers"] for k, p in plans.items() if isinstance(p, dict) and p.get("markers")}
-        result = _export_plans(job_id, plans, target_nle, audio_path, markers=why_markers or None,
-                               project_name=os.path.basename(folder.rstrip("/\\")))
+
+        # Export any plans not already exported by Claude Director directly (prevents duplicate timelines)
+        plans_to_export = {k: p for k, p in plans.items() if k not in director_exported_keys}
+        why_markers = {k: p["markers"] for k, p in plans_to_export.items() if isinstance(p, dict) and p.get("markers")}
+        if plans_to_export:
+            result = _export_plans(job_id, plans_to_export, target_nle, audio_path, markers=why_markers or None,
+                                   project_name=os.path.basename(folder.rstrip("/\\")))
+        else:
+            _progress(job_id, 100)
+            result = {"timelines_created": list(director_exported_keys), "plans": plans}
         result["plan_file"] = plan_file
+        if director_reply:
+            result["director_summary"] = director_reply
 
         # Apply Reference 3D LUT to DaVinci Resolve timeline if available
         if ref_lut_path and target_nle in ("resolve", "both") and resolve_adapter.is_connected():
@@ -1668,6 +1649,147 @@ _DIRECTOR_STEP_LABELS = {
     "director_auto_edit": "Story Director se draft bana raha hoon", "director_people": "Dulha-dulhan aur family dekh raha hoon",
     "director_vows": "Vows aur speech ki lines dekh raha hoon", "run_code": "Apna code chala raha hoon",
 }
+
+
+def _desired_director_formats(
+    mode: str,
+    formats: List[str],
+    is_motion_graphics: bool,
+    is_square: bool,
+    instructions: str,
+) -> List[Dict[str, Any]]:
+    """Returns the exact creative timeline specs that the Claude-Code Director Agent should craft."""
+    specs: List[Dict[str, Any]] = []
+    if mode == "reels":
+        asp = "1:1" if is_square else "9:16"
+        if "teaser" in formats:
+            specs.append({"key": "teaser", "name": f"01_Ad_{'Square_1x1' if is_square else 'Reel_9x16'}", "seconds": 45, "aspect": asp, "style": "viral_reel"})
+        if "highlight" in formats:
+            specs.append({"key": "highlight", "name": f"02_Ad_{'Square_30s_1x1' if is_square else 'Shorts_30s'}", "seconds": 30, "aspect": asp, "style": "viral_reel"})
+    elif mode == "youtube":
+        if "teaser" in formats or "highlight" in formats:
+            specs.append({"key": "highlight", "name": "01_YouTube_Main_Edit", "seconds": 240, "aspect": "16:9", "style": "youtube_main"})
+        if "full_film" in formats:
+            specs.append({"key": "teaser", "name": "02_YouTube_Shorts_Highlights", "seconds": 60, "aspect": "9:16", "style": "youtube_short"})
+    elif mode == "music_video":
+        if "teaser" in formats or "highlight" in formats:
+            specs.append({"key": "highlight", "name": "01_Music_Video_Cut", "seconds": 180, "aspect": "16:9", "style": "music_video"})
+        if "full_film" in formats:
+            specs.append({"key": "teaser", "name": "02_Cinematic_Mood_Montage", "seconds": 60, "aspect": "16:9", "style": "music_montage"})
+    elif mode == "custom" or is_motion_graphics:
+        asp = "1:1" if is_square else ("9:16" if ("reel" in instructions.lower() or "9:16" in instructions.lower() or "short" in instructions.lower()) else "16:9")
+        if "highlight" in formats or "teaser" in formats:
+            specs.append({"key": "highlight", "name": f"01_Custom_Motion_Graphics_{asp.replace(':', 'x')}", "seconds": 60, "aspect": asp, "style": "custom_motion"})
+        if "teaser" in formats and "highlight" in formats:
+            specs.append({"key": "teaser", "name": f"02_Short_Ad_30s_{asp.replace(':', 'x')}", "seconds": 30, "aspect": asp, "style": "custom_motion_short"})
+    else:  # wedding
+        if "teaser" in formats:
+            specs.append({"key": "teaser", "name": "01_Wedding_Teaser", "seconds": 60, "aspect": "16:9", "style": "wedding_teaser"})
+        if "highlight" in formats:
+            specs.append({"key": "highlight", "name": "02_Cinematic_Highlight", "seconds": 240, "aspect": "16:9", "style": "wedding_highlight"})
+        if "reel" in formats:
+            specs.append({"key": "reel", "name": "03_Wedding_Reel_9x16", "seconds": 30, "aspect": "9:16", "style": "wedding_reel"})
+        if "same_day" in formats:
+            specs.append({"key": "same_day", "name": "05_Same_Day_Edit", "seconds": 150, "aspect": "16:9", "style": "wedding_same_day"})
+    return specs
+
+
+def _run_claude_code_director_build(
+    job_id: str,
+    mode: str,
+    desired_specs: List[Dict[str, Any]],
+    target_nle: str,
+    audio_path: str,
+    music_info: Optional[Dict[str, Any]],
+    ref_video: str,
+    ref_lut_path: Optional[str],
+    voice_path: str,
+    instructions: str,
+    is_motion_graphics: bool,
+) -> Tuple[set, set, str]:
+    """Runs the FULL Claude-Code Autonomous Film Director Agent inside wedding_job() whenever Smart AI is ON.
+    Bypasses rigid template rules so Claude watches real frames, studies the reference & song,
+    drafts, visually self-critiques, and commits studio-grade timelines cut-by-cut."""
+    built_keys: set = set()
+    exported_keys: set = set()
+    steps = [0]
+
+    def on_event(kind: str, msg: str) -> None:
+        if kind == "tool":
+            steps[0] += 1
+            _progress(job_id, min(87, 76 + steps[0]))
+            _log(job_id, f"🤖 {_DIRECTOR_STEP_LABELS.get(msg, 'Running ' + msg)}…", "info")
+        else:
+            _log(job_id, f"💬 {msg}", "normal")
+
+    base = _assistant_execute(job_id)
+
+    def execute(name: str, args: Dict[str, Any]) -> Any:
+        out = base(name, args)
+        if name in ("director_build_timeline", "director_auto_edit"):
+            k = re.sub(r"[^A-Za-z0-9_\-]", "_", str(args.get("key") or args.get("format") or "ai_edit"))[:40]
+            built_keys.add(k)
+            if (args.get("editor") or "project") != "none":
+                exported_keys.add(k)
+        return out
+
+    fmt_lines = "\n".join(
+        f"  - key='{s['key']}', sequence_name='{s['name']}', target_duration=~{s['seconds']}s, aspect='{s['aspect']}' ({s['style']})"
+        for s in desired_specs
+    )
+    music_note = ""
+    if audio_path and os.path.isfile(audio_path):
+        bpm = (music_info or {}).get("bpm") or "?"
+        drops = (music_info or {}).get("drop_times") or []
+        music_note = (
+            f"Song / Audio track: {audio_path} (BPM ~{bpm}, drops at {[round(float(d), 1) for d in drops[:8]]}). "
+            "Call director_analyze_audio on it to align major cuts to bars/beats/drops and end cleanly at audible_end.\n"
+        )
+    ref_note = (
+        f"Reference Video / Style to match: {ref_video}\n"
+        "  -> MUST inspect it visually with director_view_media so your hook, framing, shot rhythm, and energy match the reference!\n"
+        if ref_video else ""
+    )
+    lut_note = f"Matching Reference 3D LUT already generated: {ref_lut_path}\n" if ref_lut_path else ""
+    vo_note = f"AI Voiceover audio ready (auto-attached): {voice_path}\n" if voice_path else ""
+
+    request = (
+        f"FULL SMART AI STUDIO BUILD (Claude-Code Director Mode).\n"
+        f"Workflow Mode: {mode.upper()}" + (" (Photo/PSD Motion Graphics)\n" if is_motion_graphics else "\n")
+        + f"Target NLE: {target_nle}\n"
+        + f"Timelines you MUST build:\n{fmt_lines}\n"
+        + music_note + ref_note + lut_note + vo_note
+        + f"Editor's Creative Prompt: {instructions or 'Create a breathtaking, studio-grade cinematic edit with an unforgettable opening hook, clean story arc, beat-locked rhythm, and emotional finale.'}\n\n"
+        "EXECUTE THIS LIKE CLAUDE CODE WORKING DIRECTLY IN THE STUDIO (do NOT ask questions; complete every step):\n"
+        "1. UNDERSTAND: Call director_project_overview and director_list_clips (check tier A hero shots, fps, moment, people, audio, usable windows). "
+        + ("Call director_analyze_audio(transcribe=True) on the voiceover/audio. " if (mode == "custom" or is_motion_graphics) and audio_path else "Call director_analyze_audio on the song if present. ")
+        + ("Call director_view_media on the reference video. " if ref_video else "")
+        + "Call director_people and director_vows if this is a wedding.\n"
+        "2. WATCH REAL FRAMES: Call director_view_clips on your top candidate shots (prefer tier A, sharp focus, open eyes, genuine emotion, couple/hero visibility). NEVER pick shots blindly from filenames.\n"
+        "3. CRAFT & SELF-CRITIQUE EVERY TIMELINE:\n"
+        "   - For wedding formats, you can optionally draft fast with director_auto_edit(editor='none'), then inspect the chosen cuts visually with director_view_clips, replace any weak/repeated/blurred shots, tighten pacing to hit the song's drops/bars, and commit the polished cut with director_build_timeline.\n"
+        "   - Apply slow motion (speed_percent: 50) ONLY on high-fps clips (fps >= 48) for dramatic emotional hero moments; keep 24-30fps clips at 100% so they never stutter.\n"
+        "   - Maintain shot-size contrast (Wide -> Mid -> Close) and never repeat the same shot back-to-back.\n"
+        "   - Weave emotional spoken vow lines (live_sound: true) over quiet/instrumental sections of the song.\n"
+        "   - IMPORTANT: Pass editor='none' to director_build_timeline while building/refining — our pipeline will cleanly batch-export ALL your final timelines together to "
+        f"'{target_nle}' immediately after you finish (zero duplicate sequences in the editor!).\n"
+        "4. FINISH: End with a crisp 4-6 line Director's Cut Summary (in the editor's prompt language — Hindi/Hinglish/English) explaining your opening hook, story arc, music drop highlights, and shot choices."
+    )
+
+    try:
+        reply = cloud_ai_client.assistant_turn(
+            [], request, _assistant_tools(), execute,
+            on_event=on_event,
+            max_steps=100,
+            system_extra=DIRECTOR_GUIDE,
+        )
+        for line in (reply or "").splitlines():
+            if line.strip():
+                _log(job_id, f"🎬 {line.strip()}", "info")
+        return built_keys, exported_keys, reply or ""
+    except Exception as e:
+        _log(job_id, f"Smart AI Director note: {e} — keeping built cuts & filling any remaining formats automatically.", "warning")
+        return built_keys, exported_keys, ""
 
 
 def reedit_timeline_job(job_id: str, prompt: str, target_timeline: str = "all", target_nle: str = "", ref_video_input: str = "") -> None:
@@ -2301,7 +2423,7 @@ def smart_audio(job_id: str, mode: str, formats: List[str], analyzed: List[Dict[
 # Smart AI Director: like Claude Code, Smart AI looks at the footage, listens to the song, studies the
 # reference images / videos and then cuts the timeline itself (clip by clip), instead of keyword rules.
 # ----------------------------------------------------------------------
-_DIR_IMG_W = 512
+_DIR_IMG_W = 640
 
 DIRECTOR_TOOLS: List[Dict[str, Any]] = [
     {"name": "director_project_overview",
@@ -2402,23 +2524,23 @@ DIRECTOR_TOOLS: List[Dict[str, Any]] = [
 DIRECTOR_NAMES = {t["name"] for t in DIRECTOR_TOOLS}
 
 DIRECTOR_GUIDE = (
-    "\n\nHOW YOU EDIT (like a senior wedding editor at the timeline: understand, draft, check, refine):\n"
-    "1. Understand: director_project_overview, director_list_clips (tier A hero / B usable / C reject, ritual moment, "
-    "people, camera move, audio). Listen to the song with director_analyze_audio (bars, sections, drops, instrumental "
-    "parts, audible end). Look at every reference the user gives with director_view_media. director_people shows who "
-    "is who; director_vows shows the spoken lines.\n"
-    "2. Draft fast: director_auto_edit builds a complete Story Director edit (ritual order, couple first, cuts on "
-    "bars/beats, best shot on the drop, vows over instrumentals). Pass the user's wishes as instructions, or your own "
-    "acts when the story should be different.\n"
-    "3. Check like an editor: director_get_timeline + director_view_clips on the cuts. Look for weak or repeated shots, "
-    "closed eyes, the wrong ritual order, a weak hook or ending, cuts that miss the music.\n"
-    "4. Refine: rebuild the timeline with director_build_timeline (exact source in/out inside each clip's usable "
-    "window; live_sound for vow lines from director_vows; a short note per cut). Never pick shots only from file "
-    "names or scores - look at them.\n"
-    "5. Finish in the editor with the other tools (colour, letterbox, markers, titles) when asked.\n"
-    "6. End with a short summary of what you cut and why, in the user's language.\n"
-    "When no tool can do something and run_code is available, write a small Python script for it (save outputs "
-    "in AVF_WORK, never touch the original footage), check its output, then continue with the tools.\n"
+    "\n\nHOW YOU EDIT (exact Claude-Code senior film-editor workflow: understand, watch, draft, self-critique, refine):\n"
+    "1. Understand: director_project_overview, director_list_clips (tier A hero / B usable / C reject, native fps, ritual moment, "
+    "people, camera move, audio, usable action window). Listen to the song with director_analyze_audio (BPM, bars, sections, drops, "
+    "instrumental parts, audible end). Study every reference video/image visually with director_view_media. Check director_people "
+    "and director_vows for bride/groom roles and emotional spoken lines.\n"
+    "2. Watch real frames FIRST: call director_view_clips on candidate shots before locking them in. NEVER choose shots only from "
+    "file names or numeric scores — verify crisp focus, open eyes, authentic emotion, framing, and lighting.\n"
+    "3. Draft & Self-Critique: for wedding edits you can build a fast structural draft with director_auto_edit (editor='none'), "
+    "then inspect the draft with director_get_timeline + director_view_clips. Hunt down weak hooks, repeated angles, closed eyes, "
+    "wrong ritual order, or cuts that miss the musical drop.\n"
+    "4. Refine to studio quality: rebuild with director_build_timeline (exact source in/out inside each clip's usable window; "
+    "50% slow motion ONLY on high-fps clips >= 48 fps; shot-size contrast Wide -> Mid -> Close; snap_to_beats when music leads; "
+    "live_sound=true for emotional vows over instrumental parts; a short creative note per cut).\n"
+    "5. Finish in the editor with color/LUT, letterbox, markers, or HyperFrames titles when asked.\n"
+    "6. End with a clear studio summary of what you cut and why, in the user's language (Hindi/Hinglish/English).\n"
+    "When no built-in tool covers a custom visual/audio need and run_code is available, write a focused Python script "
+    "(save outputs in AVF_WORK, never touch original footage), verify stdout, then continue with the tools.\n"
     "Footage paths the user writes in quotes are files on this computer - open them with your tools."
 )
 
@@ -2517,7 +2639,8 @@ def director_call(name: str, args: Dict[str, Any], job_id: str = "") -> Any:
         for i, c in clips[off:off + lim]:
             a, b = _dir_window(c)
             rows.append({"i": i, "file": os.path.basename(c.get("file_path", "")), "cam": c.get("camera", ""),
-                         "len": round(float(c.get("duration") or 0), 2), "use": [round(a, 2), round(b, 2)],
+                         "len": round(float(c.get("duration") or 0), 2), "fps": round(float(c.get("native_fps") or 25.0), 1),
+                         "use": [round(a, 2), round(b, 2)],
                          "peak": c.get("action_peak_seconds"), "shot": c.get("shot_type", ""),
                          "q": c.get("quality_score"), "ws": c.get("wedding_score"),
                          "moment": c.get("ai_moment") or c.get("moment") or "", "move": c.get("camera_move", ""),
@@ -2685,6 +2808,9 @@ def director_call(name: str, args: Dict[str, Any], job_id: str = "") -> Any:
                 bt = beat_analyzer.analyze_audio(music, 25.0).get("beat_times") or []
                 moved = _snap_to_beats(plan, bt)
                 _log(job_id, f"  🎵 {moved} cuts locked to the beat", "info") if job_id else None
+        if data.get("voiceover") and os.path.isfile(str(data.get("voiceover"))):
+            plan["voiceover"] = data["voiceover"]
+            plan["voiceover_duration"] = float(data.get("voiceover_duration") or 0)
         markers = {key: [{"seconds": float(m["seconds"]), "name": str(m["name"])[:60]} for m in (args.get("markers") or [])]
                    + [{"seconds": e["timeline_start"], "name": "Smart AI", "note": e["why"]} for e in entries if e.get("why")]}
         plan["markers"] = markers[key]
@@ -2699,6 +2825,8 @@ def director_call(name: str, args: Dict[str, Any], job_id: str = "") -> Any:
         if target != "none":
             res = _export_plans(job_id or _new_job(), {key: plan}, target, plan.get("audio", ""), markers=markers,
                                 project_name=data.get("project_name") or "AI_Project")
+            if data.get("ref_lut_path") and target in ("resolve", "both") and resolve_adapter.is_connected():
+                resolve_adapter.apply_lut_to_timeline(data["ref_lut_path"])
         return {"built": plan["sequence_name"], "shots": len(entries), "duration": plan["total_duration"],
                 "beat_synced": bool(plan.get("beat_synced")), "editor": target, "plan_file": saved,
                 "in_resolve": res.get("timelines_created", []), "premiere_xmls": res.get("premiere_xmls", []),
@@ -2747,7 +2875,8 @@ def director_call(name: str, args: Dict[str, Any], job_id: str = "") -> Any:
                 "music_out": plan.get("music_out"), "vows_used": len(plan.get("captions") or []),
                 "cuts": [{"clip": index_of.get(os.path.normpath(e["file_path"] or "")), "at": e["timeline_start"],
                           "len": e["duration"], "speed": e["speed_percent"], "why": e.get("why", "")} for e in plan["clips"]],
-                "in_resolve": res.get("timelines_created", []), "premiere_xmls": res.get("premiere_xmls", [])}
+                "in_resolve": res.get("timelines_created", []), "premiere_xmls": res.get("premiere_xmls", []),
+                "edius_xmls": res.get("edius_xmls", [])}
 
     if name == "director_people":
         if (args.get("action") or "list") == "set_role":
@@ -2924,7 +3053,9 @@ def smart_ai_settings() -> Dict[str, Any]:
             data = json.load(f)
     except (OSError, ValueError):
         data = {}
-    return {"allow_code": bool(data.get("allow_code")), "sandboxed": platform.system() == "Darwin"}
+    # Enabled by default on macOS (Apple sandbox-exec protects footage & blocks internet); opt-in on Windows
+    default_allow = platform.system() == "Darwin"
+    return {"allow_code": bool(data.get("allow_code", default_allow)), "sandboxed": platform.system() == "Darwin"}
 
 
 def save_smart_ai_settings(allow_code: bool) -> Dict[str, Any]:

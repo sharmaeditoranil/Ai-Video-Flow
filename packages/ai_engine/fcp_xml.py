@@ -90,7 +90,17 @@ def at_timebase(clips: List[Dict[str, Any]], fps: float, sequential: bool = Fals
         if c.get("in_frame") is not None and c.get("out_frame") is not None:
             seconds = (int(c["out_frame"]) - int(c["in_frame"])) / src
             c["in_frame"] = int(round(int(c["in_frame"]) * fps / src))
-            if sequential:
+            spd = int(c.get("speed_percent") or 100)
+            planned = (sequential and spd == 100 and not c.get("is_still")
+                       and c.get("timeline_start") is not None and c.get("timeline_end") is not None)
+            if planned and abs((float(c["timeline_end"]) - float(c["timeline_start"])) - seconds) <= 3.0 / src + 0.02:
+                # The plan's clock is the truth: the clip ends on the frame the plan says, so cuts, beats,
+                # markers and music ducking never drift (in/out rounding used to add up cut after cut)
+                end_f = int(round(float(c["timeline_end"]) * fps))
+                length = max(1, end_f - int(placed))
+                placed += length
+                exact = placed / fps
+            elif sequential:
                 exact += seconds
                 length = max(1, int(round(exact * fps)) - int(placed))
                 placed += length

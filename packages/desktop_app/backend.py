@@ -398,12 +398,24 @@ def _append_plan_to_resolve(plan: Dict[str, Any], items_by_path: Dict[str, Any])
     if plan.get("tracks"):
         return _append_tracks_to_resolve(plan, items_by_path)
     entries = []
+    try:
+        tl_fps = float(resolve_adapter._current_project.GetSetting("timelineFrameRate") or 0)
+    except Exception:
+        tl_fps = 0.0
     for c in plan.get("clips", []):
         item = items_by_path.get(os.path.normpath(c.get("file_path") or ""))
         if not item:
             continue
         start = int(c.get("in_frame", 0))
         end = max(start + 1, int(c.get("out_frame", start + 1)) - 1)
+        # Place by the plan's clock: this cut is exactly as long on the timeline as the plan says, so later
+        # cuts, beats and markers never drift (only for cuts at normal speed; retimed cuts arrive pre-rendered)
+        if tl_fps and "timeline_start" in c and "timeline_end" in c and int(c.get("speed_percent", 100) or 100) == 100 and not c.get("is_still"):
+            frames_tl = int(round(float(c["timeline_end"]) * tl_fps)) - int(round(float(c["timeline_start"]) * tl_fps))
+            src_fps = float(c.get("native_fps") or 0) or ((int(c.get("out_frame", 0)) - start) / max(0.001, float(c.get("duration") or 0) or 0.001))
+            want = int(round(frames_tl * src_fps / tl_fps))
+            if want >= 1 and abs(want - (end + 1 - start)) <= 3:
+                end = start + want - 1
         entries.append({"mediaPoolItem": item, "startFrame": start, "endFrame": end, "speed_percent": c.get("speed_percent", 100)})
     if not entries:
         return 0
@@ -554,9 +566,62 @@ def send_to_resolve(plan_path: Optional[str] = None) -> Dict[str, Any]:
         return {"success": False, "error": str(e)}
 
 
+def prepare_plan_for_editors(plan: Dict[str, Any], out_dir: Optional[str] = None, job_id: str = "") -> int:
+    """Editors lay a clip down at its source length, so a retimed cut (50% slow motion, 130% fast) would come
+    out at the wrong length and push every later cut off the beat, the markers and the music ducking.
+    Retimed cuts are therefore rendered at their final speed first (original resolution, never touching the
+    footage); the cut keeps its planned place and length. Returns how many cuts were rendered."""
+    if plan.get("tracks"):
+        return 0
+    entries = plan.get("clips") or []
+    todo = []
+    for e in entries:
+        spd = int(e.get("speed_percent") or round(float(e.get("speed", 1.0) or 1.0) * 100) or 100)
+        if spd == 100 or e.get("is_still") or e.get("fx_rendered") or not e.get("file_path"):
+            continue
+        dur = float(e.get("duration") or 0)
+        if dur <= 0:
+            continue
+        fps = float(e.get("native_fps") or 0) or (int(e.get("out_frame", 0)) - int(e.get("in_frame", 0))) / (dur * spd / 100.0)
+        e.setdefault("native_fps", round(fps, 3))
+        e.setdefault("in_seconds", round(int(e.get("in_frame", 0)) / fps, 3))
+        e["out_seconds"] = round(float(e["in_seconds"]) + dur * spd / 100.0, 3)
+        e["speed_percent"] = spd
+        todo.append(e)
+    if not todo:
+        return 0
+    planned = [(e.get("timeline_start"), e.get("timeline_end"), e.get("duration")) for e in entries]
+    from packages.ai_engine import cinematic_fx
+    if job_id:
+        _log(job_id, f"  🎞 Rendering {len(todo)} slow / fast motion cuts at their final speed…", "info")
+    saved_fx = [(e, e.get("fx")) for e in todo]
+    for e in todo:
+        e["fx"] = "none"                     # only the speed is baked here
+    done = cinematic_fx.render_timeline_fx_batch(todo, out_dir or os.path.join(code_work_dir(), "retimed"), color_preset="none",
+                                                 aspect=str(plan.get("aspect_ratio") or "16:9"), fps=float(plan.get("fps") or 25.0),
+                                                 keep_source_size=True)
+    for e, fx in saved_fx:
+        if fx is not None:
+            e["fx"] = fx
+    # keep the plan's clock: same place and length as planned (the render is within a frame of it)
+    for e, (a, b, d) in zip(entries, planned):
+        e["timeline_start"], e["timeline_end"], e["duration"] = a, b, d
+        if e.get("fx_rendered") and e in todo:
+            fps = float(e.get("native_fps") or 25.0)
+            e["out_frame"] = max(1, min(int(e.get("out_frame", 1)), int(round(float(d) * fps))))
+            e["out_seconds"] = round(e["out_frame"] / fps, 3)
+    return done
+
+
 def _export_plans(job_id: str, plans: Dict[str, Dict[str, Any]], target_nle: str, audio_path: str = "",
                   markers: Optional[Dict[str, List[Dict[str, Any]]]] = None, project_name: str = "") -> Dict[str, Any]:
     """Builds every plan in the chosen editor(s). `markers` maps plan key -> [{"seconds", "name"}]."""
+    for _plan in plans.values():
+        try:
+            if isinstance(_plan, dict):
+                prepare_plan_for_editors(_plan, job_id=job_id)
+        except Exception as e:
+            _log(job_id, f"Slow / fast motion could not be pre-rendered ({e}); those cuts play at normal speed.", "warning")
     # DaVinci Resolve: live Media Pool import + timelines
     created_resolve = []
     if target_nle in ("resolve", "both"):
@@ -1568,38 +1633,75 @@ def wedding_job(job_id: str, folder: str, audio_path: str, formats: List[str], t
 
 def _snap_to_beats(plan: Dict[str, Any], beat_times: List[float]) -> int:
     """Shortens each clip so every cut lands on a beat of the song (at least one beat per clip).
+    Vows / speech cuts keep their full line. Markers, music-ducking regions and captions move with their
+    cuts. Story Director plans that were already cut to the song (bars, drops, song end) are left alone.
     Returns how many cuts were moved onto the beat."""
     import bisect
     beats = sorted(float(b) for b in beat_times if b > 0)
     if len(beats) < 4:
         return 0
-    t, moved, out = 0.0, 0, []
+    if plan.get("story_director") and plan.get("music_out"):
+        plan["beat_synced"] = True
+        return 0
+    t, moved, out, moves = 0.0, 0, [], []
     for c in plan.get("clips", []):
         dur = float(c.get("duration", 0))
         if dur <= 0:
             continue
-        # last beat that still fits inside this clip, otherwise the first beat after `t`
-        i = bisect.bisect_right(beats, t + dur) - 1
-        if i < 0 or beats[i] <= t + 0.3:
-            i = bisect.bisect_right(beats, t + 0.3)
-            if i >= len(beats):
-                break  # song is over
-        new_dur = beats[i] - t
-        if new_dur > dur + 0.01:
-            new_dur = dur  # the clip is too short to reach the next beat: keep it whole
+        if c.get("keep_audio") or c.get("duck_music"):
+            new_dur = dur                      # a spoken line is never cut short
         else:
-            moved += 1
-        fps = (c["out_frame"] - c["in_frame"]) / dur if dur else 25.0
+            # last beat that still fits inside this clip, otherwise the first beat after `t`
+            i = bisect.bisect_right(beats, t + dur) - 1
+            if i < 0 or beats[i] <= t + 0.3:
+                i = bisect.bisect_right(beats, t + 0.3)
+                if i >= len(beats):
+                    break  # song is over
+            new_dur = beats[i] - t
+            if new_dur > dur + 0.01:
+                new_dur = dur  # the clip is too short to reach the next beat: keep it whole
+            else:
+                moved += 1
+        fps = (c["out_frame"] - c["in_frame"]) / dur if dur else 25.0      # source frames per timeline second
+        old_start = float(c.get("timeline_start", t))
         c = dict(c, duration=round(new_dur, 3), timeline_start=round(t, 3), timeline_end=round(t + new_dur, 3),
-                 out_frame=int(c["in_frame"] + new_dur * fps))
+                 out_frame=int(round(c["in_frame"] + new_dur * fps)))
         if "in_seconds" in c:
-            c["out_seconds"] = round(float(c["in_seconds"]) + new_dur, 3)
+            # source seconds = timeline seconds x speed (a 50% slow-motion cut uses half as much source)
+            c["out_seconds"] = round(float(c["in_seconds"]) + new_dur * float(c.get("speed", 1.0) or 1.0), 3)
+        moves.append((old_start, old_start + dur, c))
         out.append(c)
         t += new_dur
     plan["clips"] = out
     plan["clip_count"] = len(out)
     plan["total_duration"] = round(t, 2)
     plan["beat_synced"] = True
+
+    def moved_time(x: float) -> Optional[float]:
+        for a0, b0, c in moves:
+            if a0 - 0.011 <= x < b0 - 0.011 or abs(x - a0) < 0.011:
+                y = c["timeline_start"] + (x - a0)
+                return round(y, 3) if y < c["timeline_end"] - 0.01 or abs(x - a0) < 0.011 else None
+        return None
+
+    if plan.get("markers"):
+        kept = []
+        for m in plan["markers"]:
+            y = moved_time(float(m.get("seconds", 0)))
+            if y is not None:
+                kept.append(dict(m, seconds=y))
+        plan["markers"] = kept
+    if plan.get("captions"):
+        caps = []
+        for cap in plan["captions"]:
+            y0 = moved_time(float(cap["start"]))
+            if y0 is None:
+                continue
+            clip_end = next((c["timeline_end"] for a0, b0, c in moves if c["timeline_start"] <= y0 < c["timeline_end"]), t)
+            caps.append(dict(cap, start=y0, end=round(min(clip_end, y0 + float(cap["end"]) - float(cap["start"])), 3)))
+        plan["captions"] = caps
+    if "duck_regions" in plan:
+        plan["duck_regions"] = [{"start": c["timeline_start"], "end": c["timeline_end"], "db": -18.0} for c in out if c.get("duck_music")]
     return moved
 
 

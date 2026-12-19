@@ -24,6 +24,8 @@ import numpy as np
 
 logger = logging.getLogger("ai_video_flow.cinematic_fx")
 
+MIN_RENDER_BYTES = 600      # a real MP4 with one frame is larger; ffmpeg's exit code is the main check
+
 SUPPORTED_FX = {
     "none",
     "slow_push_in",
@@ -193,6 +195,7 @@ def render_fx_subclip(
     native_fps: float = 0.0,
     beat_offsets: Optional[List[float]] = None,
     keep_audio: bool = False,
+    keep_source_size: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Renders a trimmed, color-balanced, retimed (slow-mo / fast-mo / speed-ramp) and audio-FX-styled
     high-quality subclip into `out_dir`. Works identically across EDIUS, Premiere Pro, and DaVinci Resolve."""
@@ -228,7 +231,9 @@ def render_fx_subclip(
     beats_norm = [round(float(b), 2) for b in (beat_offsets or []) if 0.0 <= float(b) <= src_dur * 2.5][:6]
 
     # Deterministic content hash cache (instant on repeat renders)
-    sig_str = f"{os.path.abspath(source_path)}|{in_seconds:.3f}|{out_seconds:.3f}|{fx_key}|{color_key}|{w}x{h}|{fps_val:.2f}|{speed}|{beats_norm}|{keep_audio}"
+    # keep_source_size: a speed-only render for the editors keeps the clip's own resolution (e.g. 4K)
+    keep_src = bool(keep_source_size and fx_key in ("none", "cinematic_slowmo", "fast_motion"))
+    sig_str = f"{os.path.abspath(source_path)}|{in_seconds:.3f}|{out_seconds:.3f}|{fx_key}|{color_key}|{'src' if keep_src else f'{w}x{h}'}|{fps_val:.2f}|{speed}|{beats_norm}|{keep_audio}"
     h_id = hashlib.sha1(sig_str.encode("utf-8")).hexdigest()[:14]
     os.makedirs(out_dir, exist_ok=True)
     out_mp4 = os.path.join(out_dir, f"fx_{fx_key}_{speed}p_{h_id}.mp4")
@@ -245,7 +250,7 @@ def render_fx_subclip(
     else:
         target_dur = src_dur * (100.0 / speed)
 
-    if os.path.isfile(out_mp4) and os.path.getsize(out_mp4) > 8192:
+    if os.path.isfile(out_mp4) and os.path.getsize(out_mp4) > MIN_RENDER_BYTES:
         return {
             "file_path": out_mp4,
             "in_seconds": 0.0,
@@ -256,7 +261,8 @@ def render_fx_subclip(
         }
 
     # Build clean FFmpeg filtergraph
-    base_scale = f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1,format=yuv420p"
+    base_scale = ("scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1,format=yuv420p" if keep_src else
+                  f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1,format=yuv420p")
     color_f = build_color_filter(source_path, (in_seconds + out_seconds) * 0.5, color_key)
 
     pre_filters = [base_scale]
@@ -376,7 +382,7 @@ def render_fx_subclip(
             timeout=120,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-        if proc.returncode != 0 or not os.path.isfile(out_mp4) or os.path.getsize(out_mp4) < 4096:
+        if proc.returncode != 0 or not os.path.isfile(out_mp4) or os.path.getsize(out_mp4) < MIN_RENDER_BYTES:
             logger.warning(f"FX render ({fx_key}) fallback for {os.path.basename(source_path)}: {proc.stderr[:240]}")
             return None
         return {
@@ -401,6 +407,7 @@ def render_timeline_fx_batch(
     beat_times: Optional[List[float]] = None,
     render_all_color_balance: bool = False,
     max_workers: int = 3,
+    keep_source_size: bool = False,
 ) -> int:
     """Renders FX-styled (and optionally color-balanced) cuts in parallel, updating each entry
     in-place to point to its rendered subclip while preserving `source_file_path` metadata.
@@ -442,6 +449,7 @@ def render_timeline_fx_batch(
                 native_fps=float(e.get("native_fps") or 0.0),
                 beat_offsets=rel_beats,
                 keep_audio=bool(e.get("keep_audio") or e.get("duck_music")),
+                keep_source_size=keep_source_size,
             ): (idx, e)
             for idx, e, rel_beats in tasks
         }

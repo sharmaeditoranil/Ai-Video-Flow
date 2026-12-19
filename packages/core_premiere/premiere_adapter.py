@@ -821,8 +821,6 @@ class PremiereAdapter:
                 ET.SubElement(bfrate, "timebase").text = str(int(fps))
                 ET.SubElement(bfrate, "ntsc").text = "FALSE"
 
-            curr_frame += dur_frames
-
         # -------------------------------------------------------------
         # Audio Section: Track A1 (Camera Audio) + Track A2 (BGM Music with Ducking)
         # -------------------------------------------------------------

@@ -477,6 +477,17 @@
     document.querySelectorAll("#nle button").forEach((b) => b.classList.toggle("active", b.dataset.nle === v));
   }
   document.querySelectorAll("#nle button").forEach((b) => b.addEventListener("click", () => setNle(b.dataset.nle)));
+  let deliver = ["editor", "video", "both"].includes(store.get("avf.deliver")) ? store.get("avf.deliver") : "editor";
+  function setDeliver(v) {
+    deliver = v;
+    store.set("avf.deliver", v);
+    document.querySelectorAll("#deliver button").forEach((b) => b.classList.toggle("active", b.dataset.deliver === v));
+    $("nle").hidden = $("nle-label").hidden = v === "video";
+    $("deliver-hint").textContent = v === "editor" ? ""
+      : "Cuts, transitions, colour aur music ke saath taiyaar MP4 'Final Videos' folder me milega (Full Film ko chhod kar).";
+  }
+  document.querySelectorAll("#deliver button").forEach((b) => b.addEventListener("click", () => setDeliver(b.dataset.deliver)));
+  setDeliver(deliver);
   const nleChosen = !!store.get("avf.nle");
   setNle(nle);
   if (!nleChosen) store.set("avf.nle", "");
@@ -570,7 +581,7 @@
     consoleBox.innerHTML = "";
     try {
       const started = await api("/api/run-wedding", {
-        folder: loadedFolder, audio, formats, target_nle: nle, mode, ref_video: ref,
+        folder: loadedFolder, audio, formats, target_nle: nle, mode, ref_video: ref, deliver,
         instructions: $("in-notes").value.trim(),
         tier: $("chk-ai-review").checked && !LONG_MODES.includes(mode) ? "premium" : "free",
         ai_music: $("chk-ai-review").checked && $("chk-ai-music").checked,
@@ -594,7 +605,12 @@
         log(consoleBox, "Stopped: " + (job.error || "unknown error"), "error");
         updateLiveProgress(job.progress || 0, "Error: " + (job.error || "Stopped"));
       } else {
-        updateLiveProgress(100, "✨ Timelines Ready! Loaded in " + (nle === "resolve" ? "DaVinci Resolve" : nle.toUpperCase()));
+        const vids = (job.result && job.result.final_videos) || [];
+        const where = nle === "resolve" ? "DaVinci Resolve" : nle === "both" ? "all editors" : nle === "premiere" ? "Premiere Pro" : "EDIUS";
+        updateLiveProgress(100, deliver === "video"
+          ? (vids.length ? `✨ ${vids.length} final video taiyaar!` : "Video nahi ban saka — log dekhiye")
+          : "✨ Timelines Ready! Loaded in " + where + (vids.length ? ` · ${vids.length} final video bhi taiyaar` : ""));
+        if (vids.length && job.result.final_video_dir) api("/api/open-folder", { path: job.result.final_video_dir });
       }
       fetchStatus();
       fetchLicense();
@@ -1254,7 +1270,9 @@
       const n = document.querySelectorAll("#outputs input:checked").length;
       const ed = document.querySelector("#nle button.active span");
       const sd = document.getElementById("chk-same-day");
-      return `${n} timeline${n === 1 ? "" : "s"} → ${ed ? ed.textContent : ""}` + (sd && sd.checked && !sd.closest("[hidden]") ? " · ⚡ Same-Day" : "");
+      const dv = (document.querySelector("#deliver button.active") || { dataset: {} }).dataset.deliver;
+      const to = dv === "video" ? "final video (MP4)" : (ed ? ed.textContent : "") + (dv === "both" ? " + final video" : "");
+      return `${n} timeline${n === 1 ? "" : "s"} → ${to}` + (sd && sd.checked && !sd.closest("[hidden]") ? " · ⚡ Same-Day" : "");
     },
     4: () => {
       const on = (document.getElementById("chk-ai-review") || {}).checked;

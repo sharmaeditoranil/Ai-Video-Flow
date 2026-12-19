@@ -206,7 +206,7 @@
 
               <!-- STEP 3: Timelines & Export Target -->
               <div class="step">
-                <div class="step-title"><span class="step-n">3</span>Timelines &amp; NLE Target</div>
+                <div class="step-title"><span class="step-n">3</span>Timelines &amp; Output</div>
                 <label class="lbl" style="margin-top:0;">Output Timelines</label>
                 <div class="checks" id="outputs"></div>
                 <label class="same-day-row" id="same-day-row">
@@ -215,7 +215,15 @@
                 </label>
                 <div class="hint" id="mode-hint"></div>
 
-                <label class="lbl" style="margin-top:14px;">Send to NLE</label>
+                <label class="lbl" style="margin-top:14px;">Edit kahan chahiye?</label>
+                <div class="segmented" id="deliver">
+                  <button data-deliver="editor" class="active">Editing software</button>
+                  <button data-deliver="video">Final video (MP4)</button>
+                  <button data-deliver="both">Dono</button>
+                </div>
+                <div class="hint" id="deliver-hint"></div>
+
+                <label class="lbl" style="margin-top:14px;" id="nle-label">Editing software</label>
                 <div class="nle-picker" id="nle">
                   <button data-nle="resolve" class="active" title="DaVinci Resolve">
                     <img src="nle/resolve.png" alt=""><span>DaVinci Resolve</span>

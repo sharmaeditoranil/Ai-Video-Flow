@@ -168,6 +168,7 @@
   }
 
   function renderStatus(data) {
+    if (window.avfAutoNle) window.avfAutoNle(data);
     const r = data.resolve || {};
     const p = data.premiere || {};
     const c = (data.claude || {}).claude_desktop || {};
@@ -476,7 +477,17 @@
     document.querySelectorAll("#nle button").forEach((b) => b.classList.toggle("active", b.dataset.nle === v));
   }
   document.querySelectorAll("#nle button").forEach((b) => b.addEventListener("click", () => setNle(b.dataset.nle)));
+  const nleChosen = !!store.get("avf.nle");
   setNle(nle);
+  if (!nleChosen) store.set("avf.nle", "");
+  // Until the editor picks one, follow what is on this computer: the editing program that is open, else installed.
+  window.avfAutoNle = (data) => {
+    if (store.get("avf.nle")) return;
+    const r = data.resolve || {}, p = data.premiere || {}, e = data.edius || {};
+    const pick = r.resolve_running ? "resolve" : p.running ? "premiere" : e.running ? "edius"
+      : p.installed && !e.installed ? "premiere" : e.installed && !p.installed ? "edius" : "";
+    if (pick && pick !== nle) { setNle(pick); store.set("avf.nle", ""); }
+  };
 
   async function browseInto(input, kind, prompt) {
     const r = await api("/api/browse", { kind, prompt });

@@ -193,3 +193,54 @@ class TestEdiusDongleAdapter(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestEdiusWaitsForProject(unittest.TestCase):
+    """Dongle or no dongle: when EDIUS is not ready yet, the app waits and then sends by itself."""
+
+    def _xml(self, tmp):
+        p = os.path.join(tmp, "t_EDIUS.xml")
+        with open(p, "w", encoding="utf-8") as f:
+            f.write("<xmeml version='4'/>")
+        return p
+
+    def test_closed_edius_says_a_project_is_needed(self):
+        adapter = EdiusAdapter()
+        adapter._system_os = "Windows"
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(adapter, "detect_dongles", return_value={"present": False, "vendor": "", "kind": "none"}), \
+                 patch.object(adapter, "detect_running_windows", return_value=[]), \
+                 patch.object(adapter, "_copy_to_clipboard", return_value=True):
+                res = adapter.send_to_running_edius([self._xml(tmp)], auto_launch=False)
+        self.assertFalse(res["sent"])
+        self.assertTrue(res["needs_project"])
+
+    def test_sends_by_itself_once_a_project_is_open(self):
+        adapter = EdiusAdapter()
+        adapter._system_os = "Windows"
+        win = {"hwnd": 1, "pid": 2, "title": "EDIUS X - [Shaadi]", "project_name": "Shaadi", "has_open_project": True,
+               "elevated": False, "is_dongle_suspected": False}
+        seen = []
+        with tempfile.TemporaryDirectory() as tmp:
+            xml = self._xml(tmp)
+            with patch.object(adapter, "detect_dongles", return_value={"present": False, "vendor": "", "kind": "none"}), \
+                 patch.object(adapter, "detect_running_windows", side_effect=[[], [], [win], [win], [win]]), \
+                 patch.object(adapter, "is_current_process_elevated", return_value=False), \
+                 patch.object(adapter, "_copy_to_clipboard", return_value=True), \
+                 patch.object(adapter, "_run_ps_direct_import", return_value={"sent": True, "imported": ["t_EDIUS.xml"], "method": "x"}) as ps:
+                res = adapter.send_when_ready([xml], wait_seconds=5, poll_seconds=0.01, on_done=seen.append)
+        self.assertTrue(res["sent"])
+        ps.assert_called_once()
+        self.assertFalse(ps.call_args.kwargs["elevate"])
+        self.assertEqual(seen, [res])
+
+    def test_wait_gives_up_quietly_and_a_new_wait_replaces_the_old(self):
+        adapter = EdiusAdapter()
+        adapter._system_os = "Windows"
+        with patch.object(adapter, "detect_running_windows", return_value=[]), \
+             patch.object(adapter, "_run_ps_direct_import") as ps:
+            res = adapter.send_when_ready(["x.xml"], wait_seconds=0.05, poll_seconds=0.01)
+            self.assertTrue(res["timed_out"])
+            ps.assert_not_called()
+            with patch.object(adapter, "detect_running_windows", side_effect=lambda: adapter.cancel_waiting() or []):
+                self.assertTrue(adapter.send_when_ready(["x.xml"], wait_seconds=2, poll_seconds=0.01).get("replaced"))

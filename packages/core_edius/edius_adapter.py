@@ -540,6 +540,15 @@ try {
         }
 
         if ([EdiusWin32]::FillOpenDialog($dlg, $fpath)) {
+            # EDIUS closes the Open dialog when it accepts the file; if it stays open, nothing was imported
+            $closeBy = (Get-Date).AddSeconds(6)
+            while (((Get-Date) -lt $closeBy) -and [EdiusWin32]::IsWindowVisible($dlg)) {
+                Start-Sleep -Milliseconds 150
+            }
+            if ([EdiusWin32]::IsWindowVisible($dlg)) {
+                $errMsg = "EDIUS did not accept the file in its Open dialog."
+                break
+            }
             $imported += [System.IO.Path]::GetFileName($fpath)
             # Wait briefly in case EDIUS shows a safe 'Project Importer (FCP XML)' confirmation OK dialog
             Start-Sleep -Milliseconds 900
@@ -1389,6 +1398,7 @@ class EdiusAdapter:
                 "dongle_detected": bool(dongle["present"]),
                 "dongle_vendor": dongle.get("vendor", ""),
                 "clipboard_copied": clipboard_ok,
+                "needs_project": True,
                 "edius_dir": output_dir,
                 "files": target_files,
                 "message": (
@@ -1419,6 +1429,7 @@ class EdiusAdapter:
                     proj_label = win.get("project_name") or win.get("title") or "EDIUS"
                     break
 
+        project_open = bool(win.get("has_open_project"))
         target_elevated = bool(win.get("elevated"))
         self_elevated = self.is_current_process_elevated()
         need_elevate = bool(target_elevated and not self_elevated)
@@ -1489,6 +1500,7 @@ class EdiusAdapter:
             "dongle_vendor": dongle_label,
             "active_project": proj_label,
             "clipboard_copied": clipboard_ok,
+            "needs_project": not project_open,
             "window_title": win["title"],
             "edius_dir": output_dir,
             "files": target_files,
@@ -1498,6 +1510,43 @@ class EdiusAdapter:
                 + ". XML path clipboard me copy hai: EDIUS me File -> Import Project -> FCP XML -> Ctrl+V karein."
             ),
         }
+
+    def send_when_ready(
+        self,
+        xml_paths: List[str],
+        edl_paths: Optional[List[str]] = None,
+        wait_seconds: float = 900.0,
+        poll_seconds: float = 3.0,
+        on_wait: Optional[Callable[[str], None]] = None,
+        on_done: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> Dict[str, Any]:
+        """Waits until an EDIUS window with an open project shows up (a dongle user opens EDIUS from their own
+        dongle launcher, a normal user from the Start menu) and then sends the timelines by itself - nobody has
+        to come back and press 'Send again'. Only one such wait runs at a time: a newer one replaces it."""
+        self._watch_id = getattr(self, "_watch_id", 0) + 1
+        my_id = self._watch_id
+        deadline = time.time() + max(float(wait_seconds), 0.0)
+        result: Dict[str, Any] = {"success": True, "sent": False, "timed_out": True,
+                                  "message": "EDIUS me project nahi khula - 'Send again' dabayein jab EDIUS taiyaar ho."}
+        while self._system_os == "Windows" and time.time() < deadline:
+            if getattr(self, "_watch_id", 0) != my_id:
+                result = {"success": True, "sent": False, "replaced": True, "message": ""}
+                break
+            wins = self.detect_running_windows()
+            if wins and wins[0].get("has_open_project"):
+                time.sleep(min(2.0, poll_seconds))        # let the project finish loading
+                result = self.send_to_running_edius(xml_paths, edl_paths, auto_launch=False, on_wait=on_wait)
+                break
+            time.sleep(poll_seconds)
+        if on_done and not result.get("replaced"):
+            try:
+                on_done(result)
+            except Exception:
+                pass
+        return result
+
+    def cancel_waiting(self) -> None:
+        self._watch_id = getattr(self, "_watch_id", 0) + 1
 
     # ------------------------------------------------------------------
     # Universal FCP XML (xmeml v4) + CMX 3600 EDL Export

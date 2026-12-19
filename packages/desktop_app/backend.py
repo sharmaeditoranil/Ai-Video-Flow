@@ -566,6 +566,66 @@ def send_to_resolve(plan_path: Optional[str] = None) -> Dict[str, Any]:
         return {"success": False, "error": str(e)}
 
 
+FINAL_VIDEO_DIR = "Final Videos"
+FINAL_VIDEO_MAX_SECONDS = 45 * 60      # longer films (a 2-hour full film) are made for the editing program
+
+
+def final_video_dir(project_name: str) -> str:
+    safe = re.sub(r"[^\w\- ]+", "_", project_name or "Project").strip() or "Project"
+    return os.path.join(OUTPUT_DIR, FINAL_VIDEO_DIR, safe)
+
+
+def render_plans_to_video(job_id: str, plans: Dict[str, Dict[str, Any]], data: Dict[str, Any],
+                          quality: str = "final", keys: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+    """"Finish it here": renders each timeline to a finished MP4 in the output folder (cuts, speed, colour,
+    transitions, effects, song with ducking, vows, SFX). The footage is only read."""
+    from packages.ai_engine import final_render
+    out_dir = final_video_dir(data.get("project_name") or os.path.basename(str(data.get("folder") or "").rstrip("/\\")))
+    todo = [(k, p) for k, p in plans.items() if isinstance(p, dict) and (keys is None or k in keys)]
+    results: List[Dict[str, Any]] = []
+    for n, (key, plan) in enumerate(todo, 1):
+        name = plan.get("sequence_name") or key
+        if plan.get("tracks"):
+            _log(job_id, f"  {name}: a multi-camera track layout is for the editing program — no finished video.", "info")
+            continue
+        if float(plan.get("total_duration") or 0) > FINAL_VIDEO_MAX_SECONDS:
+            _log(job_id, f"  {name} is {float(plan['total_duration']) / 60:.0f} min long — open it in your editing program to export.", "warning")
+            continue
+        if not plan.get("clips"):
+            continue
+        out = os.path.join(out_dir, re.sub(r"[^\w\- ]+", "_", name) + ("_preview" if quality == "preview" else "") + ".mp4")
+        _log(job_id, f"🎬 Rendering the finished video {n}/{len(todo)}: {name} ({float(plan.get('total_duration') or 0):.0f}s)…", "info")
+        last = [0]
+
+        def progress(pct: int, msg: str, _last=last) -> None:
+            if pct - _last[0] >= 20 or pct >= 100:
+                _last[0] = pct
+                _log(job_id, f"   {msg} · {pct}%", "info")
+
+        try:
+            res = final_render.render_plan(plan, out, os.path.join(code_work_dir(), "final"), clips=data.get("analyzed") or [],
+                                           quality=quality, on_progress=progress,
+                                           lut_path=data.get("ref_lut_path") if data.get("ref_video") else None)
+        except Exception as e:
+            _log(job_id, f"  Could not render {name}: {e}", "error")
+            results.append({"key": key, "name": name, "error": str(e)})
+            continue
+        if quality != "preview":
+            plan["final_video"] = out
+            if plan.get("captions_srt") and os.path.isfile(plan["captions_srt"]):
+                try:
+                    import shutil
+                    shutil.copyfile(plan["captions_srt"], os.path.splitext(out)[0] + ".srt")
+                except OSError:
+                    pass
+        res["key"], res["name"] = key, name
+        results.append(res)
+        _log(job_id, f"  ✅ {os.path.basename(out)} · {res['width']}x{res['height']} · {res['duration']}s", "info")
+    if any("path" in r for r in results) and quality != "preview":
+        _log(job_id, f"📁 Finished videos are in: {out_dir}", "info")
+    return results
+
+
 def prepare_plan_for_editors(plan: Dict[str, Any], out_dir: Optional[str] = None, job_id: str = "") -> int:
     """Editors lay a clip down at its source length, so a retimed cut (50% slow motion, 130% fast) would come
     out at the wrong length and push every later cut off the beat, the markers and the music ducking.
@@ -607,6 +667,7 @@ def prepare_plan_for_editors(plan: Dict[str, Any], out_dir: Optional[str] = None
     for e, (a, b, d) in zip(entries, planned):
         e["timeline_start"], e["timeline_end"], e["duration"] = a, b, d
         if e.get("fx_rendered") and e in todo:
+            e["baked"] = "speed"
             fps = float(e.get("native_fps") or 25.0)
             e["out_frame"] = max(1, min(int(e.get("out_frame", 1)), int(round(float(d) * fps))))
             e["out_seconds"] = round(e["out_frame"] / fps, 3)
@@ -706,6 +767,8 @@ def _export_plans(job_id: str, plans: Dict[str, Dict[str, Any]], target_nle: str
                     _log(job_id, f"  🚀 {sent['message']}", "info")
                 elif sent.get("message"):
                     _log(job_id, f"  🟡 EDIUS: {sent['message']}", "warning" if sent.get("needs_admin") else "info")
+                if sent.get("needs_project"):
+                    _edius_send_when_ready(job_id, created_edius, created_edius_edls)
 
     _progress(job_id, 100)
     summary = []
@@ -721,6 +784,24 @@ def _export_plans(job_id: str, plans: Dict[str, Dict[str, Any]], target_nle: str
 
 LAST_PREMIERE = "last_premiere.json"
 LAST_EDIUS = "last_edius.json"
+EDIUS_WAIT_SECONDS = 15 * 60
+
+
+def _edius_send_when_ready(job_id: str, xmls: List[str], edls: List[str]) -> None:
+    """EDIUS is closed or has no project open yet (usual with a dongle: the editor opens EDIUS from the dongle's own
+    launcher). Keep watching in the background and send the timelines the moment a project is open."""
+    _log(job_id, "  ⏳ EDIUS me project kholiye (Dongle se ya seedha) - khulte hi timeline apne aap aa jayegi. "
+                 f"{EDIUS_WAIT_SECONDS // 60} minute tak intezaar rahega.", "info")
+
+    def done(res: Dict[str, Any]) -> None:
+        if res.get("sent"):
+            _log(job_id, f"  🚀 {res.get('message', 'EDIUS me timeline khul gayi.')}", "info")
+        elif res.get("message"):
+            _log(job_id, f"  🟡 EDIUS: {res['message']}", "warning")
+
+    threading.Thread(target=edius_adapter.send_when_ready, args=(xmls, edls),
+                     kwargs={"wait_seconds": EDIUS_WAIT_SECONDS, "on_done": done,
+                             "on_wait": lambda m: _log(job_id, "  " + m, "info")}, daemon=True).start()
 
 
 def _save_last_premiere(xmls: List[str], project_name: str) -> None:
@@ -791,6 +872,7 @@ def send_to_edius(prefer_edl: bool = False) -> Dict[str, Any]:
         if xmls:
             _save_last_edius(xmls, edls, pdata.get("project_name") or "AI_Video_Flow")
 
+    edius_adapter.cancel_waiting()
     return edius_adapter.send_to_running_edius(xmls, edls, prefer_edl=prefer_edl)
 
 
@@ -1171,9 +1253,14 @@ def extract_and_apply_reference_look(job_id: str, ref_video_path: str, target_nl
 
 def wedding_job(job_id: str, folder: str, audio_path: str, formats: List[str], target_nle: str = "resolve", mode: str = "wedding",
                 ref_video: str = "", instructions: str = "", tier: str = "free", ai_music: bool = False, voiceover: str = "",
-                same_day: bool = False) -> None:
+                same_day: bool = False, deliver: str = "editor") -> None:
     """`voiceover`: "" = none, "auto" = Smart AI writes the script, anything else = the script to speak.
-    `same_day` (wedding): Same-Day mode — quick analysis, no Smart AI shot review, plus the 05 Same-Day Edit."""
+    `same_day` (wedding): Same-Day mode — quick analysis, no Smart AI shot review, plus the 05 Same-Day Edit.
+    `deliver`: "editor" = timelines in the editing program (as before), "video" = finished MP4s in the output
+    folder only, "both"."""
+    deliver = deliver if deliver in ("editor", "video", "both") else "editor"
+    if deliver == "video":
+        target_nle = "none"
     try:
         from packages.ai_engine.in_clip_trimmer import in_clip_trimmer
         from packages.ai_engine.beat_analyzer import beat_analyzer
@@ -1438,6 +1525,7 @@ def wedding_job(job_id: str, folder: str, audio_path: str, formats: List[str], t
             "analyzed": analyzed,
             "plans": plans,
             "target_nle": target_nle,
+            "deliver": deliver,
             "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         }
 
@@ -1617,6 +1705,20 @@ def wedding_job(job_id: str, folder: str, audio_path: str, formats: List[str], t
         if director_reply:
             result["director_summary"] = director_reply
 
+        # "Finish it here": the finished MP4 of every timeline, in the output folder
+        if deliver in ("video", "both"):
+            _progress(job_id, 90)
+            videos = render_plans_to_video(job_id, plans, saved_plan_data)
+            result["final_videos"] = [v["path"] for v in videos if v.get("path")]
+            result["final_video_dir"] = final_video_dir(saved_plan_data["project_name"])
+            try:
+                for _pf in (plan_file, os.path.join(OUTPUT_DIR, "last_plan.json")):
+                    with open(_pf, "w", encoding="utf-8") as f:
+                        json.dump(saved_plan_data, f, indent=2, default=str)
+            except OSError:
+                pass
+            _progress(job_id, 100)
+
         # Apply Reference 3D LUT to DaVinci Resolve timeline if available
         if ref_lut_path and target_nle in ("resolve", "both") and resolve_adapter.is_connected():
             applied = resolve_adapter.apply_lut_to_timeline(ref_lut_path)
@@ -1761,6 +1863,7 @@ _DIRECTOR_STEP_LABELS = {
     "director_build_timeline": "Naya cut bana raha hoon",
     "director_auto_edit": "Story Director se draft bana raha hoon", "director_people": "Dulha-dulhan aur family dekh raha hoon",
     "director_vows": "Vows aur speech ki lines dekh raha hoon", "run_code": "Apna code chala raha hoon",
+    "director_render_video": "Video render kar raha hoon",
 }
 
 
@@ -1869,7 +1972,10 @@ def _run_claude_code_director_build(
     request = (
         f"FULL SMART AI STUDIO BUILD (Claude-Code Director Mode).\n"
         f"Workflow Mode: {mode.upper()}" + (" (Photo/PSD Motion Graphics)\n" if is_motion_graphics else "\n")
-        + f"Target NLE: {target_nle}\n"
+        + (f"Target NLE: {target_nle}\n" if target_nle != "none" else
+           "Delivery: a FINISHED VIDEO made on this computer (no editing program). Build every timeline with editor='none'; "
+           "when a timeline is built, call director_render_video(key, quality='preview'), watch it with director_view_media "
+           "and fix anything weak. The app renders the final 1080p MP4 itself after you finish.\n")
         + f"Timelines you MUST build:\n{fmt_lines}\n"
         + music_note + ref_note + lut_note + vo_note
         + f"Editor's Creative Prompt: {instructions or 'Create a breathtaking, studio-grade cinematic edit with an unforgettable opening hook, clean story arc, beat-locked rhythm, and emotional finale.'}\n\n"
@@ -1974,6 +2080,14 @@ def reedit_timeline_job(job_id: str, prompt: str, target_timeline: str = "all", 
     for line in (reply or "").splitlines():
         if line.strip():
             _log(job_id, f"💬 {line.strip()}", "info")
+    try:
+        _, _data = _dir_project()
+        if _data.get("deliver") in ("video", "both"):
+            done_keys = [k for k, p in (_data.get("plans") or {}).items() if isinstance(p, dict) and p.get("edited_by")]
+            render_plans_to_video(job_id, _data.get("plans") or {}, _data, keys=done_keys or None)
+            _dir_save_project(_data)
+    except Exception as e:
+        _log(job_id, f"Finished video not rendered: {e}", "warning")
     _progress(job_id, 100)
     _log(job_id, f"🎉 Smart AI Re-Edit Complete! {len(built)} timeline(s) cut and sent.", "info")
     with JOBS_LOCK:
@@ -2653,6 +2767,16 @@ DIRECTOR_TOOLS: List[Dict[str, Any]] = [
          "key": {"type": "string", "description": "timeline key to save as (default = format)"},
          "editor": {"type": "string", "enum": ["project", "resolve", "premiere", "edius", "both", "none"], "default": "project"}},
          "required": ["format"]}},
+    {"name": "director_render_video",
+     "description": "Render a timeline to a real video file on this computer (cuts, speed, colour, transitions, effects, "
+                    "song with ducking, vows, SFX) - like exporting from an editing program. quality 'preview' is small and "
+                    "fast: render it, then LOOK at it with director_view_media to check your own work (pacing, weak shots, "
+                    "bad transitions) and fix the timeline before the final. quality 'final' writes the finished 1080p MP4 "
+                    "into the output folder for the editor.",
+     "input_schema": {"type": "object", "properties": {
+         "key": {"type": "string", "description": "timeline key, e.g. teaser"},
+         "quality": {"type": "string", "enum": ["preview", "final", "4k"], "default": "preview"}},
+         "required": ["key"]}},
     {"name": "director_people",
      "description": "The people the app recognised in this project (bride, groom, family, guests) with how many clips each "
                     "is in; set_role names one of them so every edit prefers the couple. Face data stays on this computer.",
@@ -2700,7 +2824,11 @@ DIRECTOR_GUIDE = (
     "film grain, black-and-white flash, custom FFmpeg filtergraphs, custom SFX/audio mixes, or HyperFrames HTML motion graphics — NEVER "
     "say 'not supported'! Write and run a clean Python script via run_code saving output MP4/PNG/WAV files inside AVF_WORK, visually verify "
     "the render with director_view_media, iterate until it looks studio-grade, then drop it straight onto the timeline via file_path!\n"
-    "6. Finish in the editor with balanced color/LUT, transitions, SFX track, and markers, and end with a clear studio summary in the user's language (Hindi/Hinglish/English).\n"
+    "6. Check the result as a video: director_render_video(quality='preview') renders the timeline the way it will play; "
+    "open that file with director_view_media, judge it like a client would, and fix what is weak before you finish. When the "
+    "project's `deliver` is 'video' or 'both' the editor wants a finished film: the app renders the final MP4 itself after you "
+    "are done (in a chat or re-edit, call director_render_video(quality='final') yourself).\n"
+    "7. Finish in the editor with balanced color/LUT, transitions, SFX track, and markers, and end with a clear studio summary in the user's language (Hindi/Hinglish/English).\n"
     "Footage paths the user writes in quotes are files on this computer - open them with your tools."
 )
 
@@ -2783,7 +2911,7 @@ def director_call(name: str, args: Dict[str, Any], job_id: str = "") -> Any:
         info = get_last_plan()
         return {"project": info.get("project_name"), "plan_file": path, "folder": data.get("folder"),
                 "mode": data.get("mode"), "song": data.get("audio"), "reference_video": data.get("ref_video"),
-                "editor": data.get("target_nle"), "instructions": data.get("instructions"),
+                "editor": data.get("target_nle"), "deliver": data.get("deliver", "editor"), "instructions": data.get("instructions"),
                 "analysed_clips": len(data.get("analyzed", [])), "timelines": info.get("timelines", [])}
 
     if name == "director_list_clips":
@@ -3196,6 +3324,18 @@ def director_call(name: str, args: Dict[str, Any], job_id: str = "") -> Any:
                 rows.append({"clip": i, "file": os.path.basename(c.get("file_path", "")), "moment": c.get("moment"),
                              "people": c.get("people_roles") or [], "chosen": c.get("vow_line"), "lines": lines[:40]})
         return {"clips": rows, "note": "" if rows else "No transcripts yet - call with action 'find'."}
+
+    if name == "director_render_video":
+        _, data = _dir_project()
+        key = str(args.get("key") or "")
+        plan = (data.get("plans") or {}).get(key)
+        if not plan:
+            return {"error": f"No timeline '{key}'.", "available": list((data.get("plans") or {}).keys())}
+        quality = str(args.get("quality") or "preview")
+        res = render_plans_to_video(job_id or _new_job(), {key: plan}, data, quality=quality if quality in ("preview", "final", "4k") else "preview")
+        if res and res[0].get("path") and quality != "preview":
+            _dir_save_project(data)
+        return res[0] if res else {"error": "Nothing was rendered."}
 
     raise RuntimeError(f"Unknown tool {name}")
 
@@ -3779,7 +3919,7 @@ class AppRequestHandler(SimpleHTTPRequestHandler):
                 return
             job_id = start_job(wedding_job, data.get("folder", ""), (data.get("audio") or "").strip(), formats, target_nle, mode, ref_video,
                                instructions, tier, bool(data.get("ai_music")), (data.get("voiceover") or "").strip()[:2500],
-                               bool(data.get("same_day")))
+                               bool(data.get("same_day")), str(data.get("deliver") or "editor"))
             self._json({"success": True, "job_id": job_id})
 
         elif self.path == "/api/smart-ai/settings":

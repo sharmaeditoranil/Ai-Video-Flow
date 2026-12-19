@@ -599,8 +599,47 @@ def assemble_story(clips: List[Dict[str, Any]], plan: Dict[str, Any], target_dur
                     end_target, how = fit[-1], "bar"
         music_out = {"end": round(t, 2), "fade_seconds": 0.0 if how == "song end" and abs(t - (end_target or 0)) < 0.1 else 2.0,
                      "how": how or "fade"}
+    auto_finish(entries, {a["name"]: a["mood"] for a in acts})
     plan["music"] = {"duck_regions": duck, "music_out": music_out, "hits": hits, "captions": captions}
     return entries, t
+
+
+def auto_finish(entries: List[Dict[str, Any]], moods: Dict[str, str]) -> None:
+    """Transitions and a few gentle effects that follow the story and the song, the way an editor finishes
+    a cut: a white flash into the shot that lands on a drop, dissolves around vows and into emotional
+    acts, a whip into an energy act, a slow push-in on the hook and the hero ending, a soft glow on a few
+    emotional close-ups. Plain cuts stay plain inside an act, so the rhythm is not drowned in effects.
+    Editors get the transitions; the effects are rendered in the finished video."""
+    glow = 0
+    for i, e in enumerate(entries):
+        still = bool(e.get("is_still"))
+        mood = moods.get(e.get("act", ""), "emotion" if e.get("act") == "Hero ending" else "calm")
+        if i == 0:
+            if not still:
+                e.setdefault("fx", "slow_push_in")
+            continue
+        prev = entries[i - 1]
+        if "transition" not in e:
+            if e.get("duck_music") or prev.get("duck_music"):
+                kind, dur = "cross_dissolve", 0.5
+            elif "on the drop" in (e.get("why") or ""):
+                kind, dur = "dip_white", 0.3
+            elif e.get("act") == "Hero ending":
+                kind, dur = "cross_dissolve", 0.8
+            elif e.get("act") != prev.get("act"):
+                kind, dur = ("whip_pan", 0.3) if mood == "energy" else ("cross_dissolve", 0.6)
+            else:
+                kind, dur = "cut", 0.0
+            e["transition"] = kind
+            if kind != "cut":
+                e["transition_duration"] = dur
+        if still or e.get("duck_music") or "fx" in e:
+            continue
+        if e.get("act") == "Hero ending":
+            e["fx"] = "slow_push_in"
+        elif mood == "emotion" and e.get("shot_type") == "close_up" and e.get("tier") == "A" and glow < 3 and float(e.get("speed", 1.0)) == 1.0:
+            e["fx"] = "warm_glow"
+            glow += 1
 
 
 def music_fields(plan: Dict[str, Any]) -> Dict[str, Any]:

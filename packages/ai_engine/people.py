@@ -35,6 +35,7 @@ SFACE = {
     "size": 38696353,
     # our own server first (fast in India, no rate limits), GitHub as the fallback; the checksum decides
     "urls": [
+        "https://license.aivideoflow.in/downloads/models/face_recognition_sface_2021dec.onnx",
         "https://aivideoflow.in/downloads/models/face_recognition_sface_2021dec.onnx",
         "https://github.com/opencv/opencv_zoo/raw/main/models/face_recognition_sface/face_recognition_sface_2021dec.onnx",
     ],

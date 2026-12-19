@@ -541,7 +541,7 @@ try {
 
         if ([EdiusWin32]::FillOpenDialog($dlg, $fpath)) {
             # EDIUS closes the Open dialog when it accepts the file; if it stays open, nothing was imported
-            $closeBy = (Get-Date).AddSeconds(6)
+            $closeBy = (Get-Date).AddSeconds(10)
             while (((Get-Date) -lt $closeBy) -and [EdiusWin32]::IsWindowVisible($dlg)) {
                 Start-Sleep -Milliseconds 150
             }

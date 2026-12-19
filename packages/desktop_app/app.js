@@ -1118,7 +1118,7 @@
       renderStatus(d);
       box.innerHTML = "";
       const env = d.environment;
-      const items = [["App", `v1.1.26 · ${env.os}`], ["Python", env.python], ["Output folder", env.output_dir]];
+      const items = [["App", `v1.1.27 · ${env.os}`], ["Python", env.python], ["Output folder", env.output_dir]];
       Object.entries(env.dependencies).forEach(([k, v]) => items.push([k, v || "missing"]));
       items.forEach(([k, v]) => {
         const it = document.createElement("div");
@@ -1194,7 +1194,9 @@
     });
   }
 
-  // "New version available" banner (version set in the admin portal, else the latest GitHub release)
+  // "New version available" banner (version set in the admin portal, else the latest GitHub release).
+  // Standalone builds download the installer in the background and offer "Restart & Update".
+  let updatePoll = null;
   async function checkUpdate() {
     try {
       const u = await api("/api/update");
@@ -1202,19 +1204,61 @@
       let hidden = "";
       try { hidden = localStorage.getItem("avf-update-hidden") || ""; } catch (e) { /* storage off */ }
       if (hidden === u.latest) return;
+      const btn = $("update-get");
       $("update-text").textContent = `v${u.latest} is ready (you have v${u.current})` + (u.notes ? ` · ${u.notes}` : "") + ".";
-      $("update-get").onclick = () => openUrl(u.url);
+      btn.textContent = "Download";
+      btn.disabled = false;
+      btn.onclick = () => openUrl(u.url);
       $("update-close").onclick = () => {
         $("update-bar").hidden = true;
         try { localStorage.setItem("avf-update-hidden", u.latest); } catch (e) { /* storage off */ }
       };
       $("update-bar").hidden = false;
+      if (u.auto && !updatePoll) {
+        await api("/api/update/download", {});
+        updatePoll = setInterval(() => showUpdateProgress(u), 1500);
+        showUpdateProgress(u);
+      }
     } catch (e) { /* offline */ }
+  }
+
+  async function showUpdateProgress(u) {
+    const btn = $("update-get");
+    let s;
+    try { s = await api("/api/update/status"); } catch (e) { return; }
+    if (s.state === "downloading") {
+      btn.textContent = `Downloading ${s.progress}%…`;
+      btn.disabled = true;
+      return;
+    }
+    clearInterval(updatePoll);
+    updatePoll = null;
+    btn.disabled = false;
+    if (s.state === "ready") {
+      btn.textContent = "Restart & Update";
+      btn.onclick = async () => {
+        btn.disabled = true;
+        btn.textContent = "Updating…";
+        const r = await api("/api/update/install", {}).catch((e) => ({ error: e.message }));
+        if (r.success) {
+          $("update-text").textContent = `Installing v${u.latest}. AI Video Flow will open again in a moment.`;
+        } else {
+          alert(r.error || "Could not start the update.");
+          btn.disabled = false;
+          btn.textContent = "Restart & Update";
+        }
+      };
+    } else if (s.state === "error") {
+      // Automatic download failed: fall back to the manual link
+      btn.textContent = "Download";
+      btn.onclick = () => openUrl(u.url);
+    }
   }
 
   if (START_TAB && PAGES[START_TAB]) go(START_TAB);
   syncAiAudio();
   checkUpdate();
+  setInterval(checkUpdate, 6 * 3600 * 1000);
   fetchStatus();
   fetchLicense();
   loadTools();

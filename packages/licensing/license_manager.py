@@ -59,7 +59,7 @@ def _urlopen(url_or_req, timeout=20):
                 pass
         raise
 
-APP_VERSION = "1.1.26"
+APP_VERSION = "1.1.27"
 SERVER_URL = os.environ.get("AVF_SERVER_URL", "https://license.aivideoflow.in/index.php").rstrip("/")
 RELEASES_PAGE = "https://github.com/sharmaeditoranil/Ai-Video-Flow/releases/latest"
 RELEASES_API = "https://api.github.com/repos/sharmaeditoranil/Ai-Video-Flow/releases/latest"
@@ -292,11 +292,19 @@ class LicenseManager:
 
     def update_info(self) -> Dict[str, Any]:
         """Newer app version, if any: the admin portal's setting first, else the latest GitHub release."""
-        latest, url, notes = "", "", ""
+        from packages.licensing.updater import platform_key, can_auto_install
+        latest, url, notes, asset = "", "", "", None
         try:
             with _urlopen(f"{self.server_url}/api/v1/app/version", timeout=10) as resp:
                 d = json.loads(resp.read().decode("utf-8"))
                 latest, url, notes = d.get("latest") or "", d.get("download_url") or "", d.get("notes") or ""
+            # Auto-update installer links only count when the server signed them (the connection may be unverified)
+            if d.get("manifest"):
+                payload = _b64url_decode(d["manifest"])
+                _PUBLIC_KEY.verify(_b64url_decode(d.get("manifest_signature", "")), payload)
+                m = json.loads(payload.decode("utf-8"))
+                if m.get("v") == "update" and m.get("version") == latest:
+                    asset = (m.get("assets") or {}).get(platform_key()) or None
         except Exception:
             pass
         if not latest:
@@ -314,7 +322,8 @@ class LicenseManager:
             except ValueError:
                 return (0,)
         return {"available": bool(latest) and ver(latest) > ver(APP_VERSION), "current": APP_VERSION,
-                "latest": latest, "url": url if url.startswith("https://") else RELEASES_PAGE, "notes": notes}
+                "latest": latest, "url": url if url.startswith("https://") else RELEASES_PAGE, "notes": notes,
+                "asset": asset, "auto": bool(asset) and can_auto_install()}
 
     def ai_credentials(self) -> Tuple[str, str]:
         """License key + machine id that the Claude relay on the server authenticates."""

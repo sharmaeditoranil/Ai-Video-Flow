@@ -37,6 +37,7 @@ if root_dir not in sys.path:
 from packages.core_resolve.resolve_adapter import resolve_adapter
 from packages.core_premiere.premiere_adapter import premiere_adapter
 from packages.core_edius.edius_adapter import edius_adapter
+from packages.licensing.updater import updater
 from packages.hyperframes_engine.hyperframes_service import hyperframes_service
 from packages.licensing.license_manager import license_manager
 from packages.ai_engine.cloud_ai_client import cloud_ai_client
@@ -50,7 +51,7 @@ PSD_EXTS = {".psd", ".psb"}
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp", ".webp", ".svg"} | PSD_EXTS
 STILL_EXTS = IMAGE_EXTS
 OUTPUT_DIR = os.path.join(os.path.expanduser("~"), "AI-Video-Flow-Output")
-APP_VERSION = "1.1.26"  # launcher only reuses an already-running server with the same version
+APP_VERSION = "1.1.27"  # launcher only reuses an already-running server with the same version
 
 SESSION_TOKEN = os.environ.get("AVF_SESSION_TOKEN", "")
 ALLOWED_HOSTS: set = set()
@@ -3780,6 +3781,10 @@ class AppRequestHandler(SimpleHTTPRequestHandler):
             self._json(license_manager.update_info())
             return
 
+        if self.path == "/api/update/status":
+            self._json(updater.status())
+            return
+
         if self.path == "/api/cloud-ai/status":
             self._json(cloud_ai_client.get_status())
             return
@@ -3967,6 +3972,17 @@ class AppRequestHandler(SimpleHTTPRequestHandler):
 
         elif self.path == "/api/license/refresh":
             self._json(license_manager.refresh())
+
+        elif self.path == "/api/update/download":
+            self._json(updater.start_download(license_manager.update_info()))
+
+        elif self.path == "/api/update/install":
+            with JOBS_LOCK:
+                busy = any(j["status"] == "running" for j in JOBS.values())
+            if busy:
+                self._json({"success": False, "error": "A project is still running. Update once it finishes."}, 409)
+            else:
+                self._json(updater.install())
 
         elif self.path == "/api/assistant/send":
             text = (data.get("text") or "").strip()

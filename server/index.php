@@ -593,6 +593,26 @@ const WEBSITE_ORIGINS = ['https://aivideoflow.in', 'https://www.aivideoflow.in']
 const WEBSITE_BUY_URL = 'https://aivideoflow.in/buy';
 
 /**
+ * Latest desktop version and its notes. Uploading a new downloads/ folder is enough: its version.json
+ * ({"version": "1.1.26", "notes": "..."}) wins whenever it is newer than the number typed in the admin portal.
+ */
+function latest_desktop(PDO $pdo): array
+{
+    $ver = trim(get_setting($pdo, 'app_latest_version'));
+    $notes = get_setting($pdo, 'app_update_notes');
+    $file = __DIR__ . '/downloads/version.json';
+    if (is_file($file)) {
+        $j = json_decode((string)file_get_contents($file), true);
+        $fv = is_array($j) ? trim((string)($j['version'] ?? '')) : '';
+        if (preg_match('/^\d+(\.\d+){1,3}$/', $fv) && ($ver === '' || version_compare($fv, $ver, '>'))) {
+            $ver = $fv;
+            $notes = trim((string)($j['notes'] ?? '')) ?: $notes;
+        }
+    }
+    return ['version' => $ver, 'notes' => $notes];
+}
+
+/**
  * Installer for a platform, first match wins: the admin portal's own link, a file in downloads/ next to index.php
  * (SHA-256 cached until it changes), else the same file name in the website's downloads folder (Hostinger).
  */
@@ -942,10 +962,11 @@ if (str_starts_with($PATH, '/api/v1/')) {
 
     // Update notice: installed desktop & mobile apps compare their version with the one set in the admin portal
     if ($PATH === '/api/v1/app/version' && $METHOD === 'GET') {
-        $desktopVer = get_setting($pdo, 'app_latest_version');
+        $desk = latest_desktop($pdo);
+        $desktopVer = $desk['version'];
         $desktopUrl = get_setting($pdo, 'app_download_url', DEFAULT_DOWNLOAD_URL);
-        $desktopNotes = get_setting($pdo, 'app_update_notes');
-        $mobileVer = get_setting($pdo, 'mobile_latest_version') ?: $desktopVer;
+        $desktopNotes = $desk['notes'];
+        $mobileVer = get_setting($pdo, 'mobile_latest_version') ?: get_setting($pdo, 'app_latest_version');
         $mobileUrl = update_asset($pdo, 'android')['url'] ?? $desktopUrl;
         $mobileNotes = get_setting($pdo, 'mobile_update_notes') ?: $desktopNotes;
         json_out([
@@ -1696,7 +1717,7 @@ if ($PATH === '/download' || str_starts_with($PATH, '/download/')) {
     }
     // Mac (Apple Silicon and Intel can't be told apart from the browser) and anything else: let the user pick
     $names = ['windows' => 'Windows (64-bit)', 'mac-arm64' => 'Mac — Apple Silicon (M1/M2/M3/M4)', 'mac-x86_64' => 'Mac — Intel', 'android' => 'Android (Reels app)'];
-    $ver = get_setting($pdo, 'app_latest_version');
+    $ver = latest_desktop($pdo)['version'];
     ?>
 <!DOCTYPE html>
 <html lang="en">

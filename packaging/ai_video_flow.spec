@@ -19,7 +19,6 @@ datas = [
     (os.path.join(ROOT, "packages", "desktop_app", "app.js"), "packages/desktop_app"),
     (os.path.join(ROOT, "packages", "desktop_app", "style.css"), "packages/desktop_app"),
     (os.path.join(ROOT, "packages", "desktop_app", "logo.png"), "packages/desktop_app"),
-    (os.path.join(ROOT, "packages", "desktop_app", "ads"), "packages/desktop_app/ads"),
     (os.path.join(ROOT, "packages", "desktop_app", "nle"), "packages/desktop_app/nle"),
     (os.path.join(ROOT, "packages", "resolve_workflow"), "packages/resolve_workflow"),
     (os.path.join(ROOT, "packages", "core_premiere", "aivideoflow_bridge.zxp"), "packages/core_premiere"),

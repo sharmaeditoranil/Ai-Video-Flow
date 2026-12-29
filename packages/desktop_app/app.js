@@ -40,24 +40,17 @@
   // ------------------------------------------------------------------
   // Navigation
   // ------------------------------------------------------------------
-  const PAGES = {
-    home: ["Home", "Your editors, footage and AI in one place"],
-    studio: ["AI Studio", "Turn a folder of raw clips into ready timelines"],
-    assistant: ["AI Assistant", "Tell Smart AI what to do in your editor — Hindi, Hinglish or English"],
-    tools: ["Tools", "Run any editing function by hand"],
-    profile: ["My Profile", "Your account, plan and license"],
-    pricing: ["Pricing", "AI Editing and Smart AI Editing plans"],
-    settings: ["Settings", "Claude Desktop connection and diagnostics"],
-  };
+  const PAGES = { studio: "Edit", assistant: "AI Chat", plan: "Plan", settings: "Settings", tools: "All tools" };
+  const OLD_TABS = { home: "studio", profile: "plan", pricing: "plan" };
 
   function go(tab) {
-    document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
+    tab = OLD_TABS[tab] || tab;
+    document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.tab === (tab === "tools" ? "settings" : tab)));
     document.querySelectorAll(".pane").forEach((p) => p.classList.toggle("active", p.id === `pane-${tab}`));
-    $("page-title").textContent = PAGES[tab][0];
-    $("page-sub").textContent = PAGES[tab][1];
-    if (tab === "settings") loadDiagnostics();
+    $("page-title").textContent = PAGES[tab];
+    if (tab === "settings") { loadDiagnostics(); loadAi(true); }
     if (tab === "tools") loadTools();
-    if (tab === "pricing") loadPlans();
+    if (tab === "plan") loadPlans();
   }
   document.querySelectorAll(".nav-item").forEach((b) => b.addEventListener("click", () => go(b.dataset.tab)));
   document.addEventListener("click", (e) => {
@@ -65,11 +58,6 @@
     if (g) go(g.dataset.goto);
   });
 
-  // Ads and external links open in the normal browser
-  document.querySelectorAll(".qa-ad").forEach((a) => a.addEventListener("click", (e) => {
-    e.preventDefault();
-    openUrl(a.getAttribute("href"));
-  }));
   async function openUrl(url) {
     try { if ((await api("/api/open-url", { url })).success) return; } catch (e) { /* fall through */ }
     window.open(url, "_blank");
@@ -129,11 +117,11 @@
       const el = $(s.id);
       if (!el) return;
       if (p >= s.max || p === 100) {
-        el.className = "prog-step-item done";
+        el.className = "done";
       } else if (p >= s.min) {
-        el.className = "prog-step-item active";
+        el.className = "active";
       } else {
-        el.className = "prog-step-item";
+        el.className = "";
       }
     });
   }
@@ -146,10 +134,10 @@
     const statusEl = $("prog-status");
     if (bar) bar.style.width = "0%";
     if (percentEl) percentEl.textContent = "0%";
-    if (statusEl) statusEl.textContent = "Initializing AI Engine…";
+    if (statusEl) statusEl.textContent = "Starting…";
     ["pstep-scan", "pstep-audio", "pstep-ai", "pstep-nle"].forEach((id) => {
       const el = $(id);
-      if (el) el.className = "prog-step-item";
+      if (el) el.className = "";
     });
   }
 
@@ -160,51 +148,45 @@
     const el = $(id);
     el.className = `status ${state}`;
     el.title = title;
-  }
-  function setBadge(id, text, state) {
-    const el = $(id);
-    el.textContent = text;
-    el.className = `badge ${state || ""}`;
+    el.hidden = !state;   // only the editing programs of this computer are shown
   }
 
   function renderStatus(data) {
     if (window.avfAutoNle) window.avfAutoNle(data);
-    const r = data.resolve || {};
-    const p = data.premiere || {};
-    const c = (data.claude || {}).claude_desktop || {};
-
-    setStatus("st-resolve", r.resolve_running ? "ok" : "warn", r.resolve_running ? `DaVinci Resolve ${r.version || ""} connected` : "DaVinci Resolve is not running");
-    setBadge("home-resolve-badge", r.resolve_running ? "Connected" : "Not running", r.resolve_running ? "ok" : "warn");
-    $("home-resolve-project").textContent = r.resolve_running ? (r.current_project || "No project open") : "Open DaVinci Resolve";
-    $("home-resolve-timelines").textContent = r.resolve_running ? String(r.timeline_count ?? 0) : "—";
-    $("set-resolve").textContent = r.resolve_running ? `Connected ${r.version || ""}` : "Not running";
-
-    const pText = p.installed ? (p.running ? "Running" : "Installed") : "Not installed";
-    setStatus("st-premiere", p.running ? "ok" : (p.installed ? "warn" : ""), `Premiere Pro: ${pText}`);
-    setBadge("home-premiere-badge", pText, p.running ? "ok" : "warn");
-    $("home-premiere-version").textContent = p.installed ? (p.app_name || p.version || "Installed") : "—";
-    $("set-premiere").textContent = pText;
-
-    const ed = data.edius || {};
-    const edDongle = ed.dongle_vendor || (ed.dongle_detected ? "Dongle" : "");
-    const edProj = ed.active_project_name || "";
-    const edText = ed.running
-      ? (edDongle ? `Running (${edDongle})` : "Running")
-      : (ed.installed ? (edDongle ? `Installed · ${edDongle}` : "Installed") : (ed.system_os && ed.system_os !== "Windows" ? "Windows only" : "Not installed"));
-    const edTip = ed.running
-      ? (ed.uipi_blocked
-        ? `EDIUS (${edProj || ed.window_title || edDongle || "Dongle"}) Admin mode me hai — send karte waqt UAC popup par Yes dabayein`
-        : `EDIUS connected${edDongle ? ` (${edDongle})` : ""}${edProj ? ` · Project: ${edProj}` : ""}`)
-      : `EDIUS: ${edText}`;
-    setStatus("st-edius", ed.running ? "ok" : (ed.installed ? "warn" : ""), edTip);
-    setBadge("home-edius-badge", edText, ed.running ? "ok" : "warn");
-    $("home-edius-version").textContent = ed.running
-      ? (edProj ? `Project: ${edProj}` : (ed.window_title || ed.app_name || ed.version || "Running"))
-      : (ed.installed ? (ed.app_name || ed.version || "Installed") : (edText === "Windows only" ? "Use the XML export" : "—"));
-
-    setStatus("st-claude", c.configured ? "ok" : "warn", c.configured ? "Claude Desktop is connected" : "Press Connect to link Claude Desktop");
-    setBadge("home-claude-badge", c.configured ? "Connected" : "Not connected", c.configured ? "ok" : "warn");
-    $("set-claude").textContent = c.configured ? "Connected" : "Not connected";
+    if (data.resolve) {
+      const r = data.resolve;
+      const text = r.resolve_running ? `Connected${r.version ? " · " + r.version : ""}` : r.app_running ? "Open" : r.installed ? "Installed" : "Not installed";
+      setStatus("st-resolve", r.resolve_running ? "ok" : r.installed || r.app_running ? "warn" : "", `DaVinci Resolve: ${text}`);
+      $("set-resolve").textContent = text;
+      $("set-resolve-help").textContent = r.resolve_running || !(r.installed || r.app_running) ? "" : (r.help || "");
+    }
+    if (data.premiere) {
+      const p = data.premiere;
+      const text = p.installed ? `${p.app_name || p.version || "Installed"}${p.running ? " · open" : ""}` : "Not installed";
+      setStatus("st-premiere", p.running ? "ok" : (p.installed ? "warn" : ""), `Premiere Pro: ${text}`);
+      $("set-premiere").textContent = text;
+    }
+    if (data.edius) {
+      const ed = data.edius;
+      const dongle = ed.dongle_vendor || (ed.dongle_detected ? "dongle" : "");
+      const project = ed.active_project_name || "";
+      const text = (ed.running ? "Open" : ed.installed ? "Installed" : (ed.system_os && ed.system_os !== "Windows" ? "Files ready for a Windows PC" : "Not installed"))
+        + (ed.installed || ed.running ? [ed.app_name || ed.version, dongle, project].filter(Boolean).map((x) => " · " + x).join("") : "");
+      const tip = ed.running && ed.uipi_blocked ? "EDIUS Admin mode me hai. Send karte waqt Windows ke popup par Yes dabayein." : `EDIUS: ${text}`;
+      setStatus("st-edius", ed.running ? "ok" : (ed.installed ? "warn" : ""), tip);
+      $("set-edius").textContent = text;
+    }
+    if (data.fcp) {
+      const f = data.fcp;
+      const text = f.installed ? `${f.app_name || "Installed"}${f.version ? " " + f.version : ""}${f.running ? " · open" : ""}` : "Not installed";
+      setStatus("st-fcp", f.running ? "ok" : (f.installed ? "warn" : ""), `Final Cut Pro: ${text}`);
+      $("dest-fcp").hidden = $("row-fcp").hidden = !f.supported;   // Final Cut Pro exists only on a Mac
+      $("set-fcp").textContent = text;
+    }
+    if (data.claude) {
+      const c = data.claude.claude_desktop || {};
+      $("set-claude").textContent = c.configured ? "Connected" : "Not connected";
+    }
   }
 
   async function fetchStatus() {
@@ -230,8 +212,8 @@
   $("btn-test-resolve").addEventListener("click", async () => {
     const r = await api("/api/test-resolve", {});
     renderStatus({ resolve: r });
-    alert(r.resolve_running ? `DaVinci Resolve connected · Project: ${r.current_project || "none"}` :
-      "DaVinci Resolve is not reachable. Open it and set Preferences → System → General → External scripting using: Local.");
+    alert(r.resolve_running ? `DaVinci Resolve is connected. Project: ${r.current_project || "none"}` :
+      (r.help || "Open DaVinci Resolve first, then test again."));
   });
 
   // ------------------------------------------------------------------
@@ -241,45 +223,28 @@
 
   function renderLicense(l) {
     license = l;
-    const name = l.is_premium && l.client_name ? l.client_name : "Guest";
-    const initial = (name.trim()[0] || "?").toUpperCase();
+    const inr = (n) => "₹" + Number(n).toLocaleString("en-IN");
+    const limit = l.free_limit ?? 1;
+    const limitText = limit ? `${limit} project${limit === 1 ? "" : "s"} per day` : "paused";
+    const name = l.is_premium ? (l.client_name || l.plan_name) : "Free plan";
     $("chip-name").textContent = name;
-    $("plan-chip").textContent = "My Profile";
-    const creditsText = !l.is_premium ? "" : (l.plan_type === "local" ? "Unlimited editing" : (l.unlimited ? "Unlimited Smart AI" : `${l.credits_remaining} Smart AI weddings left`));
-    $("chip-credits").textContent = l.is_premium ? creditsText : (l.free_left_today === 0 ? "Free · used for today" : `Free · ${l.free_limit ?? 1} per day`);
-    $("chip-avatar").textContent = initial;
-    document.querySelector(".side-profile").classList.toggle("premium", !!l.is_premium);
-    $("pf-avatar").textContent = initial;
-    $("pf-name").textContent = name;
-    $("pf-email").textContent = l.is_premium ? (l.client_email || "—") : "Activate a license to see your account";
-    $("pf-plan").textContent = l.is_premium ? l.plan_name : "Free Edition";
-    $("pf-plan").classList.toggle("premium", !!l.is_premium);
-    $("lic-credits").textContent = !l.ai_enabled ? "—" : (l.unlimited ? "Unlimited" : String(l.credits_remaining));
+    $("chip-avatar").textContent = (name.trim()[0] || "A").toUpperCase();
+    $("chip-credits").textContent = l.is_premium ? `Until ${fmtDate(l.expires_at)}` : (l.free_left_today === 0 ? "Used for today" : limitText);
+    $("pf-plan").textContent = l.is_premium ? l.plan_name : "Free plan";
+    $("pf-line").textContent = l.is_premium ? [l.client_name, l.client_email, `valid until ${fmtDate(l.expires_at)}`].filter(Boolean).join(" · ")
+      : `Every feature works, ${limitText}.`;
+    // Smart AI packs are no longer sold; customers who still have one see what is left and keep AI music and voiceover
+    $("row-credits").hidden = !l.ai_enabled;
+    $("lic-credits").textContent = l.unlimited ? "Unlimited" : String(l.credits_remaining);
     $("lic-expiry").textContent = l.is_premium ? fmtDate(l.expires_at) : "—";
     $("lic-machine").textContent = l.machine_id || "…";
     if (l.license_key && !$("lic-key").value) $("lic-key").value = l.license_key;
     const err = $("lic-error");
     err.hidden = !l.error;
     err.textContent = l.error || "";
-
-    $("chat-lock").hidden = !!l.has_credits;
-    const review = $("chk-ai-review");
-    review.disabled = false;
-    const banner = $("smart-ai-locked-banner");
-    if (banner) banner.hidden = !review.checked || l.has_credits;
-    ["chk-ai-music", "chk-ai-voice"].forEach((id) => { $(id).disabled = !l.has_credits; if (!l.has_credits) $(id).checked = false; });
-    syncAiAudio();
-    const from = l.price_from || { local: 399, ai: 999 };
-    const inr = (n) => "₹" + Number(n).toLocaleString("en-IN");
-    const limit = l.free_limit ?? 1;
-    const limitText = limit ? `${limit} project${limit === 1 ? "" : "s"} per day` : "paused";
-    document.querySelectorAll(".free-limit-text").forEach((el) => (el.textContent = limitText));
-    document.querySelectorAll(".price-local").forEach((el) => (el.textContent = inr(from.local)));
-    document.querySelectorAll(".price-ai").forEach((el) => (el.textContent = inr(from.ai)));
-    $("ai-review-note").textContent = l.has_credits
-      ? `Smart AI looks at every candidate shot and picks the most emotional moments. Uses 1 wedding credit (${l.unlimited ? "unlimited plan" : l.credits_remaining + " left"}).`
-      : (l.ai_enabled ? "No Smart AI weddings left — add a Smart AI pack to continue."
-        : `Needs a Smart AI pack (from ${inr(from.ai)}). See Pricing.`);
+    if (!l.has_credits) { $("chk-ai-music").checked = false; $("chk-ai-voice").checked = false; }
+    syncAi();
+    const from = l.price_from || { local: 399 };
 
     const quota = $("quota");
     if (l.is_premium) {
@@ -289,13 +254,13 @@
       quota.innerHTML = "";
       const left = l.free_left_today;
       const txt = document.createElement("span");
-      txt.textContent = l.free_offline ? `Free plan · ${limitText} · needs an internet connection to start a project.`
-        : left == null || left > 0 ? `Free plan · ${limitText}` + (left == null ? "." : ` (${left} left today).`)
+      txt.textContent = l.free_offline ? "The free plan needs an internet connection to start a project."
+        : left == null || left > 0 ? (left == null ? `Free plan: ${limitText}.` : `Free plan: ${left} of ${limit} left today.`)
         : (limit ? "Today's free projects are used. They reset at midnight." : "The free plan is paused.");
       const go = document.createElement("button");
       go.className = "link";
-      go.dataset.goto = "pricing";
-      go.textContent = `Go unlimited from ${inr(from.local)}/month →`;
+      go.dataset.goto = "plan";
+      go.textContent = `Unlimited from ${inr(from.local)}/month`;
       quota.append(txt, " ", go);
     }
   }
@@ -340,85 +305,223 @@
   // ------------------------------------------------------------------
   // Pricing
   // ------------------------------------------------------------------
-  function planCard(p, buyUrl) {
-    const price = Number(p.price_inr), mrp = Number(p.mrp_inr || 0);
-    const save = mrp > price ? Math.round(100 - (price * 100) / mrp) : 0;
-    const local = p.kind === "local";
-    let unit, perks;
-    if (local) {
-      unit = p.validity_days >= 300 ? `₹${Math.round(price / 12)}/month, billed yearly` : "per month";
-      perks = ["No daily limit — unlimited projects", "All workflows & editors", `${p.validity_days} days · 1 computer`];
-    } else if (+p.unlimited) {
-      unit = "Unlimited Smart AI weddings";
-      perks = ["Unlimited Smart AI shot review", "AI music & voiceover", "Smart AI Assistant", "Unlimited editing · 1 year"];
-    } else {
-      unit = `₹${Math.round(price / Math.max(1, p.credits))} per wedding`;
-      perks = [`${p.credits} Smart AI weddings`, "AI music & voiceover", "Smart AI Assistant", `Unlimited editing · ${p.validity_days} days`];
-    }
-    const card = document.createElement("div");
-    card.className = "plan card" + (p.badge ? " popular" : "");
-    const tag = p.badge || (save ? `Save ${save}%` : "");
-    if (tag) { const t = document.createElement("span"); t.className = "plan-tag"; t.textContent = tag; card.appendChild(t); }
-    const h = document.createElement("h3"); h.textContent = p.name; card.appendChild(h);
-    const pr = document.createElement("div"); pr.className = "price"; pr.textContent = `₹${price.toLocaleString("en-IN")}`;
-    if (save) { const st = document.createElement("s"); st.textContent = `₹${mrp.toLocaleString("en-IN")}`; pr.appendChild(st); }
-    card.appendChild(pr);
-    const per = document.createElement("div"); per.className = "per"; per.textContent = unit + (save && p.badge ? ` · save ${save}%` : ""); card.appendChild(per);
-    const ul = document.createElement("ul"); ul.className = "perks";
-    perks.forEach((x) => { const li = document.createElement("li"); li.textContent = x; ul.appendChild(li); });
-    card.appendChild(ul);
-    const current = license.is_premium && license.plan_name === p.name;
-    const b = document.createElement("button");
-    b.className = "btn btn-block " + (p.badge ? "btn-gold" : "btn-primary");
-    b.textContent = current ? "Renew" : "Buy now";
-    b.addEventListener("click", () => openUrl(`${buyUrl}?plan=${p.id}`));
-    card.appendChild(b);
-    return card;
-  }
-
-  function showPriceGroup(g) {
-    document.querySelectorAll("#price-switch button").forEach((b) => b.classList.toggle("active", b.dataset.group === g));
-    $("group-local").hidden = g !== "local";
-    $("group-ai").hidden = g !== "ai";
-  }
-  document.querySelectorAll("#price-switch button").forEach((b) => b.addEventListener("click", () => showPriceGroup(b.dataset.group)));
+  let buyLink = "";
 
   async function loadPlans() {
-    const localBox = $("plans-local"), aiBox = $("plans-ai"), note = $("plans-note");
+    const box = $("plans-local"), note = $("plans-note"), buy = $("btn-buy");
     let data;
     try { data = await api("/api/plans"); } catch (e) { data = { success: false, plans: [] }; }
     const buyUrl = data.buy_url || license.buy_url || "https://license.aivideoflow.in/index.php/buy";
-    localBox.querySelectorAll(".plan:not(.free-plan)").forEach((c) => c.remove());
-    aiBox.innerHTML = "";
-    const freeBtn = localBox.querySelector(".free-plan button");
-    freeBtn.textContent = license.is_premium ? "Free plan" : "Your current plan";
-    if (!data.success || !data.plans.length) {
-      aiBox.innerHTML = '<div class="muted">Plans could not be loaded. Check your internet connection.</div>';
-      note.textContent = "";
+    const plans = (data.plans || []).filter((p) => p.kind === "local");
+    if (!plans.length) {
+      box.innerHTML = '<div class="hint">Prices could not be loaded. Check your internet connection.</div>';
       return;
     }
-    data.plans.forEach((p) => (p.kind === "local" ? localBox : aiBox).appendChild(planCard(p, buyUrl)));
-    note.textContent = data.payments_enabled ? "After paying, paste the license key in My Profile → License and press Activate."
-      : "Online payment is opening soon — contact us on WhatsApp to buy a plan.";
+    box.innerHTML = "";
+    const pick = (p, el) => {
+      box.querySelectorAll(".plan-opt").forEach((b) => b.classList.toggle("active", b === el));
+      buyLink = `${buyUrl}?plan=${p.id}`;
+      buy.disabled = false;
+      buy.textContent = license.is_premium ? "Renew" : "Buy now";
+    };
+    const inr = (n) => "₹" + Number(n).toLocaleString("en-IN");
+    let best = null;
+    plans.forEach((p) => {
+      const price = Number(p.price_inr), yearly = Number(p.validity_days) >= 300;
+      const months = Math.max(1, Math.round(Number(p.validity_days) / 30.4));
+      const el = document.createElement("button");
+      el.type = "button";
+      el.className = "plan-opt";
+      const b = document.createElement("b"), a = document.createElement("span"), sm = document.createElement("small");
+      b.textContent = yearly ? "Yearly" : months === 1 ? "Monthly" : p.name;
+      a.className = "amount";
+      a.textContent = inr(price);
+      const tax = document.createElement("i");
+      tax.textContent = Number(data.gst_percent) ? "+ GST" : "";   // only when the server really adds it
+      a.append(tax);
+      sm.textContent = months > 1 ? `${inr(Math.round(price / months))} per month` : `${p.validity_days} days`;
+      el.append(b, a, sm);
+      el.addEventListener("click", () => pick(p, el));
+      box.appendChild(el);
+      if (!best || Number(p.validity_days) > best.days) best = { days: Number(p.validity_days), p, el };
+    });
+    pick(best.p, best.el);
+    note.textContent = data.payments_enabled ? "UPI, card or net banking. Your license key comes right after payment and by email. Paste it below."
+      : "Online payment is opening soon. Contact us on WhatsApp to buy.";
+  }
+  $("btn-buy").addEventListener("click", () => buyLink && openUrl(buyLink));
+
+  // ------------------------------------------------------------------
+  // Your AI: the editor's own Claude / ChatGPT / Antigravity account
+  // ------------------------------------------------------------------
+  let ai = { connected: false, route: "", providers: [] };
+  let aiWait = null;
+
+  async function loadAi(fresh = false) {
+    try { ai = await api("/api/own-ai" + (fresh ? "?fresh=1" : "")); } catch (e) { return; }
+    renderAi();
+  }
+
+  function renderAi() {
+    const on = !!ai.route;
+    const name = ai.connected ? ai.name : "Smart AI pack";
+    $("ai-pill").classList.toggle("ok", on);
+    $("ai-pill-text").textContent = on ? name : "Connect your AI";
+    $("set-ai-line").textContent = ai.connected ? `${ai.name} is connected. Smart AI edits with your account.`
+      : on ? "Your Smart AI pack is in use. You can also connect your own AI." : "Not connected. The built-in AI makes your edits.";
+    $("btn-set-ai").textContent = ai.connected ? "Change" : "Connect";
+    $("chat-lock").hidden = on;
+    $("ai-switch-text").textContent = `Smart AI · ${name}`;
+    $("row-model").hidden = !ai.connected;
+    if (ai.connected && $("ai-model").dataset.provider !== ai.provider) loadModels();
+    syncAi();
+    renderAiList();
+  }
+
+  async function loadModels() {
+    const sel = $("ai-model"), provider = ai.provider;
+    sel.dataset.provider = provider;
+    try {
+      const r = await api(`/api/own-ai/models?provider=${provider}`);
+      sel.innerHTML = "";
+      (r.models || []).forEach((m) => sel.add(new Option(m.name, m.id)));
+      sel.value = ai.model || "";
+      if (sel.selectedIndex < 0) sel.selectedIndex = 0;
+    } catch (e) { sel.dataset.provider = ""; }
+  }
+  $("ai-model").addEventListener("change", async () => {
+    const r = await api("/api/own-ai/model", { model: $("ai-model").value });
+    if (!r.success) alert(r.error);
+    ai.model = $("ai-model").value;
+  });
+
+  function aiMsg(text, error = false) {
+    const m = $("ai-msg");
+    m.hidden = !text;
+    m.textContent = text || "";
+    m.classList.toggle("error", error);
+  }
+
+  function renderAiList(busy = "") {
+    const list = $("ai-list");
+    const typed = (list.querySelector("input") || {}).value || "";
+    list.innerHTML = "";
+    ai.providers.forEach((p) => {
+      const row = document.createElement("div");
+      row.className = "ai-row";
+      const info = document.createElement("div");
+      const b = document.createElement("b"), by = document.createElement("small"), needs = document.createElement("p");
+      b.textContent = p.name;
+      by.textContent = p.by;
+      b.appendChild(by);
+      needs.textContent = p.needs + (p.plan ? ` · ${p.plan} plan found` : p.signed_in && p.kind === "cli" ? " · signed in on this computer" : "");
+      info.append(b, needs);
+      const act = document.createElement("div");
+      act.className = "row-actions";
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn btn-sm";
+      if (p.connected) {
+        const ok = document.createElement("span");
+        ok.className = "on";
+        ok.textContent = "Connected";
+        btn.className = "link";
+        btn.textContent = "Disconnect";
+        btn.addEventListener("click", async () => { await api("/api/own-ai/disconnect", {}); aiMsg(""); await loadAi(); });
+        act.append(ok, btn);
+      } else {
+        btn.textContent = busy === p.id ? "Connecting…" : "Connect";
+        btn.disabled = !!busy;
+        btn.addEventListener("click", () => (p.kind === "key" ? showKeyForm(row, p) : connectAi(p)));
+        act.append(btn);
+      }
+      row.append(info, act);
+      list.appendChild(row);
+      if (typed && p.kind === "key" && !p.connected) { showKeyForm(row, p); row.querySelector("input").value = typed; }
+    });
+  }
+
+  function showKeyForm(row, p) {
+    if (row.querySelector(".keyform")) return;
+    const f = document.createElement("form");
+    f.className = "keyform pick";
+    f.innerHTML = '<input type="password" autocomplete="off" placeholder="sk-ant-…" aria-label="Claude API key"><button type="button" class="link">Get a key</button><button class="btn btn-primary btn-sm" type="submit">Connect</button>';
+    f.querySelector(".link").addEventListener("click", () => openUrl(p.get_url));
+    f.addEventListener("submit", (e) => { e.preventDefault(); connectAi(p, f.querySelector("input").value.trim()); });
+    row.appendChild(f);
+    f.querySelector("input").focus();
+  }
+
+  async function connectAi(p, key = "") {
+    clearInterval(aiWait);
+    renderAiList(p.id);
+    aiMsg(`Checking ${p.name}. This takes a few seconds…`);
+    let r;
+    try { r = await api("/api/own-ai/connect", { provider: p.id, key }); } catch (e) { r = { success: false, error: e.message }; }
+    if (r.success) {
+      store.set("avf.smartAi", "1");
+      await loadAi();
+      aiMsg(`${p.name} is connected. Smart AI is on for your next edit.`);
+      return;
+    }
+    if (!r.needs_setup) { renderAiList(); aiMsg(r.error || "Could not connect.", true); return; }
+    // Not installed or not signed in: one window does both with the vendor's own program
+    const st = await api("/api/own-ai/setup", { provider: p.id });
+    if (!st.success) { renderAiList(); aiMsg(st.error || "Could not open the sign-in window.", true); return; }
+    aiMsg(st.installing
+      ? `A window has opened. It installs the official ${p.name} program first, then your browser opens: sign in there. This page continues by itself.`
+      : `A window has opened. Sign in to ${p.name} in your browser. This page continues by itself.`);
+    const until = Date.now() + 15 * 60000;
+    aiWait = setInterval(async () => {
+      if ($("ai-dialog").hidden || Date.now() > until) { clearInterval(aiWait); renderAiList(); return; }
+      const s = await api("/api/own-ai?fresh=1").catch(() => null);
+      const now = s && (s.providers || []).find((x) => x.id === p.id);
+      if (now && now.signed_in) { clearInterval(aiWait); connectAi(p); }
+    }, 6000);
+  }
+
+  function openAiDialog() {
+    aiMsg("");
+    $("ai-dialog").hidden = false;
+    renderAiList();
+    loadAi(true);
+  }
+  function closeAiDialog() { $("ai-dialog").hidden = true; clearInterval(aiWait); }
+  $("ai-pill").addEventListener("click", openAiDialog);
+  document.addEventListener("click", (e) => { if (e.target.closest("[data-open-ai]")) openAiDialog(); });
+  $("ai-dialog-close").addEventListener("click", closeAiDialog);
+  $("ai-dialog").addEventListener("click", (e) => { if (e.target === $("ai-dialog")) closeAiDialog(); });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("ai-dialog").hidden) closeAiDialog(); });
+
+  // The Smart AI switch: there when an AI is connected, on unless the editor switched it off
+  function syncAi() {
+    const can = !!ai.route, long = LONG_MODES.includes(mode);
+    const sw = $("chk-ai-review");
+    $("ai-block").hidden = long;
+    $("ai-switch").hidden = !can;
+    $("ai-offer").hidden = can;
+    sw.checked = can && store.get("avf.smartAi") !== "0";
+    $("ai-audio").hidden = !(sw.checked && license.has_credits);
+    $("in-voice").hidden = !$("chk-ai-voice").checked;
   }
 
   // ------------------------------------------------------------------
   // AI Studio
   // ------------------------------------------------------------------
   const OUTPUTS = {
-    wedding: [["teaser", "01 Teaser — 60 s"], ["highlight", "02 Cinematic Highlight — about 4 min"], ["full_film", "03 Full Wedding Film — real-time order · 2-3 cameras: one track per camera, synced"],
-      ["reel", "04 Instagram Reel — 30 s, 9:16 · faces kept in frame", false]],
-    reels: [["teaser", "Instagram Reel — 45 s, 9:16"], ["highlight", "Shorts Teaser — 30 s, 9:16"]],
-    youtube: [["highlight", "Main edit — about 6 min"], ["full_film", "Shorts highlights — 60 s, 9:16"]],
-    music_video: [["highlight", "Music video cut — about 3 min, on the beat"], ["full_film", "Mood montage — 60 s"]],
-    podcast: [["clean", "01 Clean edit — silences and dead air removed"], ["shorts", "3 vertical shorts — the liveliest 45 s moments, 9:16"]],
-    tutorial: [["clean", "01 Clean edit — pauses and dead air removed"], ["chapters", "YouTube chapters file + chapter markers"]],
-    custom: [["highlight", "01 Voiceover Motion Graphics (Full Audio Sync)"], ["teaser", "02 Snappy Short Ad (30s)"]],
+    wedding: [["teaser", "Teaser, 60 seconds"], ["highlight", "Cinematic highlight, about 4 minutes"], ["full_film", "Full wedding film, in order, every camera on its own track"],
+      ["reel", "Instagram reel, 30 seconds, vertical", false]],
+    reels: [["teaser", "Instagram reel, 45 seconds"], ["highlight", "Short teaser, 30 seconds"]],
+    youtube: [["highlight", "Main edit, about 6 minutes"], ["full_film", "Vertical shorts, 60 seconds"]],
+    music_video: [["highlight", "Music video, about 3 minutes, on the beat"], ["full_film", "Mood montage, 60 seconds"]],
+    podcast: [["clean", "Clean edit without silences"], ["shorts", "3 vertical shorts of the liveliest moments"]],
+    tutorial: [["clean", "Clean edit without pauses"], ["chapters", "YouTube chapters and markers"]],
+    custom: [["highlight", "Photo ad timed to the voiceover"], ["teaser", "Short ad, 30 seconds"]],
   };
   const LONG_MODES = ["podcast", "tutorial"];
   let cutLevel = store.get("avf.cut") || "normal";
   let mode = START_MODE || store.get("avf.mode") || "wedding";
-  let nle = store.get("avf.nle") || "resolve";
+  let nle = "resolve";
   let loadedFolder = null;
   const consoleBox = $("console");
 
@@ -426,11 +529,14 @@
     $("outputs").innerHTML = "";
     OUTPUTS[mode].forEach(([key, label, on = true]) => {
       const l = document.createElement("label");
+      l.className = "check";
       const cb = document.createElement("input");
       cb.type = "checkbox";
       cb.checked = on;
       cb.value = key;
-      l.append(cb, document.createTextNode(label));
+      const t = document.createElement("span");
+      t.textContent = label;
+      l.append(cb, t);
       $("outputs").appendChild(l);
     });
   }
@@ -442,63 +548,79 @@
     const long = LONG_MODES.includes(mode);
     document.querySelectorAll(".short-only").forEach((el) => el.hidden = long);
     document.querySelectorAll(".long-only").forEach((el) => el.hidden = !long);
-    $("lbl-folder").textContent = long ? "Folder with the long recording(s)" : "Raw footage folder";
-    $("step2-title").textContent = long ? "Recording" : "Footage & music";
-    $("in-folder").placeholder = long ? "/Volumes/Drive/Podcast_Episode_12" : "/Volumes/Drive/Wedding_Rohit_Priya";
-    if (!loadedFolder) $("folder-info").textContent = long
-      ? "Put the full podcast / class recording here. Several files are joined in name order."
-      : "Choose the folder with your raw clips (subfolders are included).";
+    $("lbl-folder").textContent = long ? "Recording" : mode === "custom" ? "Photos and voiceover" : "Footage";
+    $("in-audio").placeholder = mode === "custom" ? "Voiceover (optional)" : "Song (optional)";
+    if (!loadedFolder) $("folder-info").textContent = "";
     $("mode-hint").textContent = {
-      wedding: "2-3 cameras are lined up by shoot time (timecode, camera clock, flashes) — one track per camera.",
-      reels: "Cuts follow the beat of your song.",
-      youtube: "Cuts follow the beat of your song. 2-3 cameras are synced by their audio (03_YouTube_Multicam_Synced).",
-      music_video: "Cuts follow the beat. Takes shot to playback are placed in the song by their audio (03_Music_Video_Synced_Takes).",
-      podcast: "2-3 cameras are synced by their audio and cut at the same moments, one track per camera.",
-      tutorial: "2-3 cameras are synced by their audio and cut at the same moments, one track per camera.",
-      custom: "Photos, PSD layers & graphics are cut and animated directly to your voiceover speech, pauses and audio rhythm.",
+      wedding: "Teaser, highlight and full film. Two or three cameras are lined up by themselves.",
+      reels: "Vertical, fast cuts on the beat of your song.",
+      youtube: "Main edit and vertical shorts, cut on the beat. Cameras are synced by their sound.",
+      music_video: "Cut on the beat. Takes shot to playback are placed by their sound.",
+      podcast: "Silences removed, vertical shorts made. Cameras are synced by their sound.",
+      tutorial: "Pauses removed, YouTube chapters made.",
+      custom: "Your photos, logos and PSD layers move with the voiceover.",
     }[mode] || "";
     renderOutputs();
-    if ($("same-day-row")) $("same-day-row").hidden = mode !== "wedding";
+    $("same-day-row").hidden = mode !== "wedding";
+    syncAi();
+    syncMore();
   }
   document.querySelectorAll(".mode").forEach((b) => b.addEventListener("click", () => setMode(b.dataset.mode)));
-  setMode(mode);
-
   function setCut(v) {
     cutLevel = v === "tight" ? "tight" : "normal";
     store.set("avf.cut", cutLevel);
     document.querySelectorAll("#cut-level button").forEach((b) => b.classList.toggle("active", b.dataset.cut === cutLevel));
   }
   document.querySelectorAll("#cut-level button").forEach((b) => b.addEventListener("click", () => setCut(b.dataset.cut)));
-  setCut(cutLevel);
-
-  function setNle(v) {
-    nle = v;
-    store.set("avf.nle", v);
-    document.querySelectorAll("#nle button").forEach((b) => b.classList.toggle("active", b.dataset.nle === v));
+  // Where the edit goes: one choice, plus two rare extras under More options
+  let dest = ["resolve", "premiere", "edius", "fcp", "video"].includes(store.get("avf.dest")) ? store.get("avf.dest") : "";
+  let deliver = "editor";
+  $("chk-also-video").checked = store.get("avf.alsoVideo") === "1";
+  $("chk-all-editors").checked = store.get("avf.allEditors") === "1";
+  function setDest(v, chosen = true) {
+    dest = v;
+    if (chosen) store.set("avf.dest", v);
+    document.querySelectorAll("#dests button").forEach((b) => b.classList.toggle("active", b.dataset.dest === v));
+    applyDest();
   }
-  document.querySelectorAll("#nle button").forEach((b) => b.addEventListener("click", () => setNle(b.dataset.nle)));
-  let deliver = ["editor", "video", "both"].includes(store.get("avf.deliver")) ? store.get("avf.deliver") : "editor";
-  function setDeliver(v) {
-    deliver = v;
-    store.set("avf.deliver", v);
-    document.querySelectorAll("#deliver button").forEach((b) => b.classList.toggle("active", b.dataset.deliver === v));
-    $("nle").hidden = $("nle-label").hidden = v === "video";
-    $("deliver-hint").textContent = v === "editor" ? ""
-      : "Cuts, transitions, colour aur music ke saath taiyaar MP4 'Final Videos' folder me milega (Full Film ko chhod kar).";
+  function applyDest() {
+    const video = dest === "video";
+    $("row-also-video").hidden = $("row-all-editors").hidden = video;
+    deliver = video ? "video" : $("chk-also-video").checked ? "both" : "editor";
+    nle = video ? "resolve" : $("chk-all-editors").checked ? "both" : dest;
+    $("pstep-nle").textContent = video ? "Make the finished video" : "Open it in your editor";
+    syncMore();
   }
-  document.querySelectorAll("#deliver button").forEach((b) => b.addEventListener("click", () => setDeliver(b.dataset.deliver)));
-  setDeliver(deliver);
-  const nleChosen = !!store.get("avf.nle");
-  setNle(nle);
-  if (!nleChosen) store.set("avf.nle", "");
+  function syncMore() {
+    const n = $("outputs").querySelectorAll("input:checked").length;
+    const parts = [`${n} timeline${n === 1 ? "" : "s"}`];
+    if (mode === "wedding" && $("chk-same-day").checked) parts.push("same-day");
+    if (deliver === "both") parts.push("finished MP4");
+    if (nle === "both" && dest !== "video") parts.push("all editors");
+    if (LONG_MODES.includes(mode) && cutLevel === "tight") parts.push("tight cut");
+    $("more-sum").textContent = parts.join(", ");
+  }
+  document.querySelectorAll("#dests button").forEach((b) => b.addEventListener("click", () => setDest(b.dataset.dest)));
+  [["chk-also-video", "avf.alsoVideo"], ["chk-all-editors", "avf.allEditors"]].forEach(([id, key]) => $(id).addEventListener("change", () => {
+    store.set(key, $(id).checked ? "1" : "0");
+    applyDest();
+  }));
+  $("chk-same-day").checked = store.get("avf.sameDay") === "1";
+  $("chk-same-day").addEventListener("change", () => store.set("avf.sameDay", $("chk-same-day").checked ? "1" : "0"));
+  $("more").addEventListener("change", syncMore);
+  $("cut-level").addEventListener("click", syncMore);
+  const destChosen = !!dest;
+  setDest(dest || "resolve", false);
   // Until the editor picks one, follow what is on this computer: the editing program that is open, else installed.
   window.avfAutoNle = (data) => {
-    if (store.get("avf.nle")) return;
-    const r = data.resolve || {}, p = data.premiere || {}, e = data.edius || {};
-    const pick = r.resolve_running ? "resolve" : p.running ? "premiere" : e.running ? "edius"
-      : p.installed && !e.installed ? "premiere" : e.installed && !p.installed ? "edius" : "";
-    if (pick && pick !== nle) { setNle(pick); store.set("avf.nle", ""); }
+    if (destChosen || store.get("avf.dest")) return;
+    const r = data.resolve || {}, p = data.premiere || {}, e = data.edius || {}, f = data.fcp || {};
+    const pick = r.resolve_running ? "resolve" : p.running ? "premiere" : e.running ? "edius" : f.running ? "fcp"
+      : r.installed && !r.needs_menu_click ? "resolve" : p.installed ? "premiere" : e.installed ? "edius" : f.installed ? "fcp" : r.installed ? "resolve" : "";
+    if (pick && pick !== dest) setDest(pick, false);
   };
+  $("chk-ai-review").addEventListener("change", () => { store.set("avf.smartAi", $("chk-ai-review").checked ? "1" : "0"); syncAi(); });
+  $("chk-ai-voice").addEventListener("change", syncAi);
 
   async function browseInto(input, kind, prompt) {
     const r = await api("/api/browse", { kind, prompt });
@@ -521,13 +643,17 @@
     $("in-folder").value = r.folder;
     store.set("avf.folder", r.folder);
     info.className = "hint ok";
-    let desc = `✓ ${totalMedia} media files (${r.video_count || 0} videos`;
-    if (r.image_count) desc += `, ${r.image_count} graphics/images${r.psd_count ? ` inc. ${r.psd_count} PSD` : ""}`;
-    desc += `) · ${r.total_gb} GB${r.audio_count ? ` · ${r.audio_count} audios` : ""}`;
+    const plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
+    const desc = [r.video_count && plural(r.video_count, "clip"), r.image_count && plural(r.image_count, "photo"),
+      r.audio_count && plural(r.audio_count, "audio file"), `${r.total_gb} GB`].filter(Boolean).join(", ");
     info.textContent = desc;
     loadedFolder = r.folder;
     return true;
   }
+
+  setMode(mode);
+  setCut(cutLevel);
+  applyDest();
 
   $("in-folder").value = store.get("avf.folder");
   $("in-audio").value = store.get("avf.audio");
@@ -537,16 +663,14 @@
   $("btn-browse-folder").addEventListener("click", async () => {
     if (await browseInto($("in-folder"), "folder", "Select your raw footage folder")) loadFolder();
   });
-  $("btn-load-folder").addEventListener("click", loadFolder);
+  $("in-folder").addEventListener("change", loadFolder);
   $("btn-clear-folder").addEventListener("click", () => {
     $("in-folder").value = "";
     store.set("avf.folder", "");
     loadedFolder = null;
     const info = $("folder-info");
     info.className = "hint";
-    info.textContent = LONG_MODES.includes(mode)
-      ? "Put the full podcast / class recording here. Several files are joined in name order."
-      : "Choose the folder with your raw clips (subfolders are included).";
+    info.textContent = "";
   });
   $("in-folder").addEventListener("keydown", (e) => { if (e.key === "Enter") loadFolder(); });
   $("btn-browse-audio").addEventListener("click", () => browseInto($("in-audio"), "audio", "Select the song"));
@@ -574,7 +698,7 @@
     const btn = $("btn-run");
     const prog = $("progress");
     btn.disabled = true;
-    btn.innerHTML = `<span class="btn-icon">⚡</span><span class="btn-text">Working…</span>`;
+    btn.textContent = "Working…";
     prog.classList.add("active");
     resetLiveProgress();
     updateLiveProgress(5, "Scanning media clips…");
@@ -584,15 +708,15 @@
         folder: loadedFolder, audio, formats, target_nle: nle, mode, ref_video: ref, deliver,
         instructions: $("in-notes").value.trim(),
         tier: $("chk-ai-review").checked && !LONG_MODES.includes(mode) ? "premium" : "free",
-        ai_music: $("chk-ai-review").checked && $("chk-ai-music").checked,
-        voiceover: $("chk-ai-review").checked && $("chk-ai-voice").checked ? ($("in-voice").value.trim() || "auto") : "",
+        ai_music: !$("ai-audio").hidden && $("chk-ai-music").checked,
+        voiceover: !$("ai-audio").hidden && $("chk-ai-voice").checked ? ($("in-voice").value.trim() || "auto") : "",
         cut_level: cutLevel,
         same_day: mode === "wedding" && $("chk-same-day") ? $("chk-same-day").checked : false,
       });
       if (!started.success) {
         log(consoleBox, started.error, "warning");
         updateLiveProgress(0, "Stopped: " + started.error);
-        if (started.limit && confirm(started.error + "\n\nOpen the plans now?")) go("pricing");
+        if (started.limit && confirm(started.error + "\n\nOpen the plans now?")) go("plan");
         return;
       }
       const job_id = started.job_id;
@@ -606,10 +730,10 @@
         updateLiveProgress(job.progress || 0, "Error: " + (job.error || "Stopped"));
       } else {
         const vids = (job.result && job.result.final_videos) || [];
-        const where = nle === "resolve" ? "DaVinci Resolve" : nle === "both" ? "all editors" : nle === "premiere" ? "Premiere Pro" : "EDIUS";
+        const where = { resolve: "DaVinci Resolve", premiere: "Premiere Pro", edius: "EDIUS", fcp: "Final Cut Pro", both: "all editors" }[nle];
         updateLiveProgress(100, deliver === "video"
-          ? (vids.length ? `✨ ${vids.length} final video taiyaar!` : "Video nahi ban saka — log dekhiye")
-          : "✨ Timelines Ready! Loaded in " + where + (vids.length ? ` · ${vids.length} final video bhi taiyaar` : ""));
+          ? (vids.length ? `Done. ${vids.length} finished video${vids.length === 1 ? "" : "s"} in the output folder.` : "The video could not be made. Open Details to see why.")
+          : `Done. Your timelines are in ${where}.` + (vids.length ? ` ${vids.length} finished video${vids.length === 1 ? "" : "s"} too.` : ""));
         if (vids.length && job.result.final_video_dir) api("/api/open-folder", { path: job.result.final_video_dir });
       }
       fetchStatus();
@@ -620,15 +744,9 @@
       updateLiveProgress(0, "Error: " + e.message);
     } finally {
       btn.disabled = false;
-      btn.innerHTML = `<span class="btn-icon">⚡</span><span class="btn-text">Build timelines</span>`;
+      btn.textContent = "Make my edit";
     }
   });
-
-  if ($("btn-clear-log")) {
-    $("btn-clear-log").addEventListener("click", () => {
-      consoleBox.innerHTML = '<div class="line muted">Ready. Load a footage folder to begin.</div>';
-    });
-  }
 
   $("btn-open-output").addEventListener("click", () => api("/api/open-folder", {}));
 
@@ -647,6 +765,11 @@
         log(consoleBox, r.success ? r.message : r.error, r.success ? (r.needs_admin ? "warning" : "info") : "warning");
         if (r.success && !r.sent && r.edius_dir) api("/api/open-folder", { path: r.edius_dir });
       }
+      if (nle === "fcp") {
+        log(consoleBox, "Opening the last timelines in Final Cut Pro…", "info");
+        const r = await api("/api/fcp/send", {});
+        log(consoleBox, r.success ? r.message : r.error, r.success ? "info" : "warning");
+      }
       if (nle === "premiere" || nle === "both") {
         log(consoleBox, "Sending the last timelines to Premiere Pro as a new project (it opens if it is closed)…", "info");
         const r = await api("/api/premiere/send", {});
@@ -662,32 +785,6 @@
   // ------------------------------------------------------------------
   // Smart AI Prompt Chips & Timeline Re-Edit System
   // ------------------------------------------------------------------
-  document.querySelectorAll(".prompt-chip").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const p = btn.dataset.prompt;
-      const notes = $("in-notes");
-      if (!notes.value.trim()) {
-        notes.value = p;
-      } else {
-        notes.value = notes.value.trim() + " | " + p;
-      }
-      $("chk-ai-review").checked = true;
-      syncAiAudio();
-    });
-  });
-
-  document.querySelectorAll(".reedit-chip").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const p = btn.dataset.prompt;
-      const rNotes = $("in-reedit-prompt");
-      if (!rNotes.value.trim()) {
-        rNotes.value = p;
-      } else {
-        rNotes.value = rNotes.value.trim() + " | " + p;
-      }
-    });
-  });
-
   async function loadLastPlan() {
     try {
       const res = await api("/api/last-plan");
@@ -709,7 +806,7 @@
       const sel = $("reedit-timeline-select");
       if (sel && res.timelines && res.timelines.length) {
         const curVal = sel.value;
-        sel.innerHTML = '<option value="all">All Timelines (Teaser + Highlight + Full Film)</option>';
+        sel.innerHTML = '<option value="all">All timelines</option>';
         res.timelines.forEach((tl) => {
           const opt = document.createElement("option");
           opt.value = tl.key;
@@ -847,16 +944,16 @@
     btnReedit.addEventListener("click", async () => {
       const prompt = $("in-reedit-prompt").value.trim();
       const refVideo = $("in-reedit-ref") ? $("in-reedit-ref").value.trim() : "";
-      if (!prompt && !refVideo) return alert("Re-edit prompt ya reference video provide kijiye (jaise: 'Teaser ko 30s me tighter cut karo, Bride entry ko pehle lao' ya reference video choose karein)");
+      if (!prompt && !refVideo) return alert("Likhiye kya badalna hai, ya ek reference video chuniye.");
       const timeline = $("reedit-timeline-select").value;
       const prog = $("progress");
       btnReedit.disabled = true;
-      btnReedit.textContent = "Re-Editing Timeline…";
+      btnReedit.textContent = "Working…";
       prog.classList.add("active");
       resetLiveProgress();
       updateLiveProgress(10, "Analyzing timeline clips for re-edit…");
       consoleBox.innerHTML = "";
-      log(consoleBox, `Starting Smart AI Re-Edit: "${prompt || 'Match Reference Look & Pace'}"...`, "info");
+      log(consoleBox, `Changing the edit: ${prompt || "match the reference"}`, "info");
 
       try {
         const res = await api("/api/re-edit-timeline", { prompt, timeline, target_nle: nle, ref_video: refVideo });
@@ -874,8 +971,8 @@
           log(consoleBox, "Re-Edit stopped: " + (job.error || "unknown error"), "error");
           updateLiveProgress(job.progress || 0, "Error: " + (job.error || "Stopped"));
         } else {
-          log(consoleBox, "✨ Smart AI Re-Edit applied successfully!", "info");
-          updateLiveProgress(100, "✨ Re-Edit Applied in Timeline!");
+          log(consoleBox, "The new edit is ready.", "info");
+          updateLiveProgress(100, "Done. The new edit is in your editor.");
         }
         loadLastPlan();
         fetchStatus();
@@ -884,7 +981,7 @@
         updateLiveProgress(0, "Error: " + e.message);
       } finally {
         btnReedit.disabled = false;
-        btnReedit.textContent = "🪄 Apply Smart AI Re-Edit";
+        btnReedit.textContent = "Change the edit";
       }
     });
   }
@@ -1081,8 +1178,7 @@
       if (!r.success) { $("tool-list").innerHTML = ""; $("tool-list").textContent = r.error; return; }
       const seen = new Set();
       tools = r.tools.filter((t) => !seen.has(t.name) && seen.add(t.name));
-      $("home-tool-count").textContent = `${tools.length} tools`;
-      renderToolList();
+            renderToolList();
     } catch (e) {
       $("tool-list").textContent = e.message;
     }
@@ -1118,7 +1214,7 @@
       renderStatus(d);
       box.innerHTML = "";
       const env = d.environment;
-      const items = [["App", `v1.1.27 · ${env.os}`], ["Python", env.python], ["Output folder", env.output_dir]];
+      const items = [["App", `${$("app-version").textContent} · ${env.os}`], ["Python", env.python], ["Output folder", env.output_dir]];
       Object.entries(env.dependencies).forEach(([k, v]) => items.push([k, v || "missing"]));
       items.forEach(([k, v]) => {
         const it = document.createElement("div");
@@ -1138,74 +1234,24 @@
   // ------------------------------------------------------------------
   // Start
   // ------------------------------------------------------------------
-  // AI music / voiceover ride on Smart AI: shown when Smart AI is switched on
-  function syncAiAudio() {
-    $("ai-audio").hidden = !$("chk-ai-review").checked;
-    $("in-voice").hidden = !$("chk-ai-voice").checked;
-  }
-  $("chk-ai-voice").addEventListener("change", syncAiAudio);
-
-  // Smart AI Premium Modal & Upsell handling
-  function showSmartAiModal() {
-    const modal = $("smart-ai-modal");
-    if (modal) modal.hidden = false;
-  }
-  function hideSmartAiModal() {
-    const modal = $("smart-ai-modal");
-    if (modal) modal.hidden = true;
-  }
-
-  const reviewEl = $("chk-ai-review");
-  reviewEl.addEventListener("change", () => {
-    syncAiAudio();
-    const banner = $("smart-ai-locked-banner");
-    if (reviewEl.checked && (!license || !license.has_credits)) {
-      if (banner) banner.hidden = false;
-    } else {
-      if (banner) banner.hidden = true;
-    }
-  });
-
-  const btnCloseModal = $("btn-close-smart-ai-modal");
-  if (btnCloseModal) btnCloseModal.addEventListener("click", hideSmartAiModal);
-
-  const btnModalFree = $("btn-modal-free");
-  if (btnModalFree) btnModalFree.addEventListener("click", hideSmartAiModal);
-
-  const btnModalUpgrade = $("btn-modal-upgrade");
-  if (btnModalUpgrade) {
-    btnModalUpgrade.addEventListener("click", () => {
-      hideSmartAiModal();
-      go("pricing");
-    });
-  }
-
-  const btnInlineUpgrade = $("btn-inline-upgrade");
-  if (btnInlineUpgrade) {
-    btnInlineUpgrade.addEventListener("click", () => {
-      go("pricing");
-    });
-  }
-
-  const modalOverlay = $("smart-ai-modal");
-  if (modalOverlay) {
-    modalOverlay.addEventListener("click", (e) => {
-      if (e.target === modalOverlay) hideSmartAiModal();
-    });
-  }
-
   // "New version available" banner (version set in the admin portal, else the latest GitHub release).
   // Standalone builds download the installer in the background and offer "Restart & Update".
   let updatePoll = null;
   async function checkUpdate() {
+    const line = $("set-update");
     try {
       const u = await api("/api/update");
-      if (!u.available) return;
+      if (!u.available) {
+        line.textContent = u.error ? "Could not check for updates. Is the internet on?" : `You have the newest version, v${u.current}.`;
+        return;
+      }
+      line.textContent = u.auto ? `v${u.latest} is downloading. It installs when you close the app.` : `v${u.latest} is available.`;
+      if (u.auto) await api("/api/update/download", {});
       let hidden = "";
       try { hidden = localStorage.getItem("avf-update-hidden") || ""; } catch (e) { /* storage off */ }
       if (hidden === u.latest) return;
       const btn = $("update-get");
-      $("update-text").textContent = `v${u.latest} is ready (you have v${u.current})` + (u.notes ? ` · ${u.notes}` : "") + ".";
+      $("update-text").textContent = `v${u.latest} (you have v${u.current})` + (u.notes ? ` · ${u.notes}` : "") + ".";
       btn.textContent = "Download";
       btn.disabled = false;
       btn.onclick = () => openUrl(u.url);
@@ -1215,7 +1261,6 @@
       };
       $("update-bar").hidden = false;
       if (u.auto && !updatePoll) {
-        await api("/api/update/download", {});
         updatePoll = setInterval(() => showUpdateProgress(u), 1500);
         showUpdateProgress(u);
       }
@@ -1256,8 +1301,9 @@
   }
 
   if (START_TAB && PAGES[START_TAB]) go(START_TAB);
-  syncAiAudio();
+  loadAi(true);
   checkUpdate();
+  $("btn-check-update").addEventListener("click", () => { $("set-update").textContent = "Checking…"; checkUpdate(); });
   setInterval(checkUpdate, 6 * 3600 * 1000);
   fetchStatus();
   fetchLicense();
@@ -1265,14 +1311,6 @@
   loadLastPlan();
   setInterval(fetchStatus, 6000);
   setInterval(fetchLicense, 60000);
-})();
-
-// Same-Day mode (wedding): remembered per computer
-(function () {
-  const cb = document.getElementById("chk-same-day");
-  if (!cb) return;
-  try { cb.checked = localStorage.getItem("avf.sameDay") === "1"; } catch (e) { /* ignore */ }
-  cb.addEventListener("change", () => { try { localStorage.setItem("avf.sameDay", cb.checked ? "1" : "0"); } catch (e) { /* ignore */ } });
 })();
 
 // Smart AI · Advanced: allow the agent to write and run its own code (off by default)
@@ -1293,91 +1331,4 @@
     if (cb.checked && !confirm("Smart AI ko is computer par code chalane ki anumati dein?")) { cb.checked = false; return; }
     call({ allow_code: cb.checked }).then(show).catch(() => {});
   });
-})();
-
-// AI Studio: the 4 steps open and close; a closed step shows a one-line summary of its choices
-(function () {
-  const steps = [...document.querySelectorAll("#pane-studio .step")];
-  if (!steps.length) return;
-  const KEY = "avf.steps";
-  let open = { 1: false, 2: true, 3: false, 4: false };
-  try { open = Object.assign(open, JSON.parse(localStorage.getItem(KEY) || "{}")); } catch (e) { /* ignore */ }
-  const val = (id) => ((document.getElementById(id) || {}).value || "").trim();
-  const base = (p) => p.replace(/[\\/]+$/, "").split(/[\\/]/).pop();
-  const summaries = {
-    1: () => { const m = document.querySelector(".mode.active b"); return m ? m.textContent.trim() : ""; },
-    2: () => {
-      const f = val("in-folder");
-      return (f ? "📁 " + base(f) : "No footage yet") + (val("in-audio") ? " · 🎵 song" : "") + (val("in-ref") ? " · 🎯 reference" : "");
-    },
-    3: () => {
-      const n = document.querySelectorAll("#outputs input:checked").length;
-      const ed = document.querySelector("#nle button.active span");
-      const sd = document.getElementById("chk-same-day");
-      const dv = (document.querySelector("#deliver button.active") || { dataset: {} }).dataset.deliver;
-      const to = dv === "video" ? "final video (MP4)" : (ed ? ed.textContent : "") + (dv === "both" ? " + final video" : "");
-      return `${n} timeline${n === 1 ? "" : "s"} → ${to}` + (sd && sd.checked && !sd.closest("[hidden]") ? " · ⚡ Same-Day" : "");
-    },
-    4: () => {
-      const on = (document.getElementById("chk-ai-review") || {}).checked;
-      return (on ? "✨ Smart AI on" : "Smart AI off") + (val("in-notes") ? " · prompt" : "");
-    },
-  };
-  steps.forEach((step, i) => {
-    const n = i + 1;
-    const title = step.querySelector(".step-title");
-    if (!title) return;
-    const body = document.createElement("div");
-    body.className = "step-body";
-    while (title.nextSibling) body.appendChild(title.nextSibling);
-    step.appendChild(body);
-    const sum = document.createElement("span");
-    sum.className = "step-sum";
-    const pill = title.querySelector(".step-pill");
-    title.insertBefore(sum, pill || null);
-    const chev = document.createElement("span");
-    chev.className = "step-chev";
-    chev.textContent = "▾";
-    title.appendChild(chev);
-    title.classList.add("collapsible");
-    title.setAttribute("role", "button");
-    title.tabIndex = 0;
-    const set = (on) => {
-      step.classList.toggle("open", on);
-      title.setAttribute("aria-expanded", on ? "true" : "false");
-      open[n] = on;
-      try { localStorage.setItem(KEY, JSON.stringify(open)); } catch (e) { /* ignore */ }
-    };
-    title.addEventListener("click", () => set(!step.classList.contains("open")));
-    title.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); set(!step.classList.contains("open")); } });
-    step.dataset.n = n;
-    set(!!open[n]);
-  });
-  const refresh = () => steps.forEach((step) => {
-    const f = summaries[step.dataset.n];
-    const el = step.querySelector(".step-sum");
-    if (f && el) el.textContent = f();
-  });
-  const pane = document.getElementById("pane-studio");
-  ["input", "change", "click"].forEach((ev) => pane.addEventListener(ev, () => setTimeout(refresh, 0)));
-  setTimeout(refresh, 300);
-  setInterval(refresh, 2000);   // folder / song filled in by Browse or a restored session
-})();
-
-// Smart AI Re-Edit card: closed by default (one-line header), opens on click; state remembered
-(function () {
-  const card = document.getElementById("reedit-card");
-  const head = document.getElementById("reedit-toggle");
-  if (!card || !head) return;
-  let on = false;
-  try { on = localStorage.getItem("avf.reedit.open") === "1"; } catch (e) { /* ignore */ }
-  const set = (v) => {
-    on = v;
-    card.classList.toggle("open", v);
-    head.setAttribute("aria-expanded", v ? "true" : "false");
-    try { localStorage.setItem("avf.reedit.open", v ? "1" : "0"); } catch (e) { /* ignore */ }
-  };
-  head.addEventListener("click", () => set(!on));
-  head.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); set(!on); } });
-  set(on);
 })();

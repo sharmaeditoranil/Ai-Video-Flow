@@ -97,7 +97,7 @@ if IS_MAC:
             "CFBundleVersion": VERSION,
             "LSMinimumSystemVersion": "11.0",
             "NSHighResolutionCapable": True,
-            "NSAppleEventsUsageDescription": "AI Video Flow uses Finder dialogs to let you choose footage folders and music files.",
+            "NSAppleEventsUsageDescription": "AI Video Flow uses this to let you choose footage folders and to open your finished timelines in your editing program.",
             "NSDesktopFolderUsageDescription": "AI Video Flow reads your footage folders.",
             "NSDocumentsFolderUsageDescription": "AI Video Flow reads your footage folders.",
             "NSDownloadsFolderUsageDescription": "AI Video Flow reads your footage folders.",

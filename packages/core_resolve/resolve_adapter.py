@@ -8,6 +8,7 @@ import os
 import sys
 import glob
 import subprocess
+import time
 import platform
 import logging
 from typing import Optional, Dict, Any, List
@@ -19,6 +20,105 @@ if not logger.handlers:
     _h.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
     logger.addHandler(_h)
     logger.propagate = False
+
+
+MENU_NAME = "AI Video Flow"
+HELP_FREE = f"Timelines open by themselves. If they ever do not, click Workspace > Scripts > {MENU_NAME} in DaVinci."
+HELP_APP_STORE = ("Your DaVinci is from the Mac App Store, and macOS keeps other apps out of it. Install the free version from "
+                  "blackmagicdesign.com and timelines open by themselves. Until then use File > Import > Timeline.")
+HELP_STUDIO = "Studio is fastest with Preferences > System > General > External scripting set to Local."
+
+MENU_SCRIPT = """-- AI Video Flow: opens your newest timelines. The app rewrites this file after every edit.
+local PROJECT, STAMP = @PROJECT@, @STAMP@
+local TIMELINES = {
+@TIMELINES@
+}
+local app = resolve or (bmd and bmd.scriptapp("Resolve"))
+local pm = app:GetProjectManager()
+local project = pm:GetCurrentProject()
+-- a fresh, empty DaVinci gets its own project; an open project gets the timelines added to it
+if not project or (project:GetTimelineCount() == 0 and project:GetName():find("^Untitled Project")) then
+  project = pm:CreateProject(PROJECT) or pm:CreateProject(PROJECT .. " " .. STAMP) or project
+end
+local pool = project:GetMediaPool()
+local function find(name)
+  for i = 1, project:GetTimelineCount() do
+    local t = project:GetTimelineByIndex(i)
+    if t and t:GetName() == name then return t end
+  end
+end
+local first
+for _, item in ipairs(TIMELINES) do
+  local again = item.name .. " " .. STAMP
+  local tl = find(again)
+  if not tl then
+    local name = find(item.name) and again or item.name
+    tl = pool:ImportTimelineFromFile(item.file, {timelineName = name, importSourceClips = true,
+                                                 setProjectSettings = project:GetTimelineCount() == 0})
+    if tl and item.lut ~= "" then
+      project:SetCurrentTimeline(tl)
+      for _, clip in ipairs(tl:GetItemListInTrack("video", 1) or {}) do
+        pcall(function() clip:GetNodeGraph():SetLUT(1, item.lut) end)
+      end
+    end
+  end
+  first = first or tl
+end
+if first then project:SetCurrentTimeline(first) end
+app:OpenPage("edit")
+pm:SaveProject()
+"""
+
+
+# Presses Workspace > Scripts > AI Video Flow. Menu items only: no typing, no mouse, DaVinci can be behind other windows.
+_MAC_PRESS = """tell application "System Events"
+  if not (exists process "Resolve") then return "closed"
+  tell process "Resolve"
+    if not (exists menu bar item "Workspace" of menu bar 1) then return "starting"
+    set scriptsMenu to menu 1 of menu item "Scripts" of menu 1 of menu bar item "Workspace" of menu bar 1
+    if not (exists menu item "@NAME@" of scriptsMenu) then return "missing"
+    if not (enabled of menu item "@NAME@" of scriptsMenu) then return "starting"
+    click menu item "@NAME@" of scriptsMenu
+    return "ok"
+  end tell
+end tell"""
+
+_WIN_PRESS = r"""
+$ErrorActionPreference = 'SilentlyContinue'
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+$A = [System.Windows.Automation.AutomationElement]
+$p = Get-Process -Name Resolve | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+if (-not $p) { if (Get-Process -Name Resolve) { 'starting' } else { 'closed' }; exit }
+$ofApp = New-Object System.Windows.Automation.PropertyCondition($A::ProcessIdProperty, $p.Id)
+function Item([string]$name, $roots) {
+  $c = New-Object System.Windows.Automation.AndCondition(
+    (New-Object System.Windows.Automation.PropertyCondition($A::ControlTypeProperty, [System.Windows.Automation.ControlType]::MenuItem)),
+    (New-Object System.Windows.Automation.PropertyCondition($A::NameProperty, $name)))
+  foreach ($r in $roots) { $f = $r.FindFirst([System.Windows.Automation.TreeScope]::Subtree, $c); if ($f) { return $f } }
+}
+function Windows() { @($A::RootElement.FindAll([System.Windows.Automation.TreeScope]::Children, $ofApp)) }
+function Press($el) {
+  $pat = $null
+  if ($el.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$pat)) { $pat.Expand() }
+  elseif ($el.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pat)) { $pat.Invoke() }
+  Start-Sleep -Milliseconds 400
+}
+function CloseMenu($el) {
+  $pat = $null
+  if ($el -and $el.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$pat)) { $pat.Collapse() }
+}
+$w = Item 'Workspace' (Windows)
+if (-not $w) { 'starting'; exit }
+Press $w
+$s = Item 'Scripts' (Windows)
+if (-not $s) { CloseMenu $w; 'starting'; exit }
+Press $s
+$i = Item '@NAME@' (Windows)
+if (-not $i) { CloseMenu $s; CloseMenu $w; 'missing'; exit }
+if (-not $i.Current.IsEnabled) { CloseMenu $s; CloseMenu $w; 'starting'; exit }
+$pat = $null
+if ($i.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pat)) { $pat.Invoke(); 'ok' } else { CloseMenu $s; CloseMenu $w; 'missing' }
+"""
 
 
 class ResolveConnectionError(Exception):
@@ -40,44 +140,82 @@ class ResolveAdapter:
         self._system_os = platform.system()
         self._setup_scripting_environment()
 
-    def _setup_scripting_environment(self) -> None:
-        """Configures sys.path to find DaVinciResolveScript according to OS."""
-        script_module_path = ""
-        if self._system_os == "Windows":
-            script_module_path = os.environ.get(
-                "RESOLVE_SCRIPT_API",
-                r"C:\Program Files\Blackmagic Design\DaVinci Resolve\Developer\Scripting\Modules"
-            )
-        elif self._system_os == "Darwin":  # macOS
-            script_module_path = os.environ.get(
-                "RESOLVE_SCRIPT_API",
-                "/Library/Application Support/Blackmagic Design/DaVinci Resolve/Developer/Scripting/Modules"
-            )
-        elif self._system_os == "Linux":
-            script_module_path = os.environ.get(
-                "RESOLVE_SCRIPT_API",
-                "/opt/resolve/Developer/Scripting/Modules"
-            )
+    # -------------------------------------------------------------
+    # INSTALL / EDITION
+    # -------------------------------------------------------------
+    def app_path(self) -> str:
+        """Where DaVinci Resolve is installed ("" when it is not)."""
+        if self._system_os == "Darwin":
+            paths = ["/Applications/DaVinci Resolve/DaVinci Resolve.app", "/Applications/DaVinci Resolve.app"]
+        elif self._system_os == "Windows":
+            roots = [os.environ.get("ProgramW6432"), os.environ.get("ProgramFiles"), r"C:\Program Files",
+                     r"D:\Program Files", r"E:\Program Files"]
+            paths = [os.path.join(r, "Blackmagic Design", "DaVinci Resolve", "Resolve.exe") for r in roots if r]
+        else:
+            paths = ["/opt/resolve/bin/resolve"]
+        return next((p for p in paths if os.path.exists(p)), "")
 
-        if script_module_path and os.path.exists(script_module_path):
-            if script_module_path not in sys.path:
-                sys.path.append(script_module_path)
-                logger.info(f"Added Resolve Scripting path: {script_module_path}")
+    def is_free_edition(self) -> Optional[bool]:
+        """True for the Mac App Store's Free edition; None when it cannot be told from outside: Blackmagic's own
+        downloads look the same from here, and only answering a connection shows it is Studio."""
+        if self._system_os != "Darwin" or not self.app_path():
+            return None
+        try:
+            import plistlib
+            with open(os.path.join(self.app_path(), "Contents", "Info.plist"), "rb") as f:
+                return "lite" in str(plistlib.load(f).get("CFBundleIdentifier", "")).lower() or None
+        except Exception:
+            return None
+
+    def is_app_store(self) -> bool:
+        """The App Store version is sandboxed: it does not read the usual Scripts folder."""
+        return self._system_os == "Darwin" and os.path.isdir(os.path.join(self.app_path(), "Contents", "_MASReceipt"))
+
+    def help_text(self) -> str:
+        return HELP_APP_STORE if self.is_app_store() else HELP_FREE + " " + HELP_STUDIO
+
+    def _setup_scripting_environment(self) -> None:
+        """Makes DaVinciResolveScript importable. The folders are the ones in Blackmagic's scripting README."""
+        app = self.app_path()
+        if self._system_os == "Windows":
+            data = os.environ.get("PROGRAMDATA", r"C:\ProgramData")
+            apis = [os.path.join(data, "Blackmagic Design", "DaVinci Resolve", "Support", "Developer", "Scripting"),
+                    os.path.join(os.path.dirname(app), "Developer", "Scripting") if app else ""]
+            lib = os.path.join(os.path.dirname(app), "fusionscript.dll") if app else ""
+        elif self._system_os == "Darwin":
+            apis = ["/Library/Application Support/Blackmagic Design/DaVinci Resolve/Developer/Scripting"]
+            lib = os.path.join(app, "Contents", "Libraries", "Fusion", "fusionscript.so") if app else ""
+        else:
+            apis, lib = ["/opt/resolve/Developer/Scripting"], "/opt/resolve/libs/Fusion/fusionscript.so"
+        env = os.environ.get("RESOLVE_SCRIPT_API")
+        for api in ([env] if env else []) + apis:
+            for folder in (os.path.join(api, "Modules"), api) if api else ():
+                if os.path.isfile(os.path.join(folder, "DaVinciResolveScript.py")):
+                    if folder not in sys.path:
+                        sys.path.append(folder)
+                        logger.info(f"Added Resolve Scripting path: {folder}")
+                    break
+            else:
+                continue
+            break
+        if lib and os.path.isfile(lib):
+            os.environ.setdefault("RESOLVE_SCRIPT_LIB", lib)
 
     def connect(self) -> bool:
         """
         Attempts to connect to a running DaVinci Resolve instance.
         Returns True if connected successfully, False otherwise.
         """
+        self._setup_scripting_environment()      # DaVinci may have been installed after this app was started
         try:
             import DaVinciResolveScript as dvr_script
             self._resolve = dvr_script.scriptapp("Resolve")
-        except ImportError:
+        except (ImportError, OSError):
             try:
                 import fusionscript as dvr_script
                 self._resolve = dvr_script.scriptapp("Resolve")
-            except ImportError:
-                logger.warning("DaVinciResolveScript module not found. Resolve may not be installed or path not set.")
+            except (ImportError, OSError):
+                logger.info("DaVinciResolveScript module not found. Resolve may not be installed.")
                 self._resolve = None
                 return False
 
@@ -115,16 +253,21 @@ class ResolveAdapter:
             "edition": "Unknown",
             "current_project": None,
             "timeline_count": 0,
-            "current_timeline": None
+            "current_timeline": None,
+            "installed": connected or bool(self.app_path()),
+            "app_running": connected or self.is_running(),
+            "needs_menu_click": False,
+            "help": ""
         }
+        if not connected and status["installed"]:
+            status["edition"] = "Free" if self.is_free_edition() else "Unknown"
+            status["needs_menu_click"] = self.is_app_store()
+            status["help"] = self.help_text()
 
         if connected and self._resolve:
             try:
                 status["version"] = self._resolve.GetVersionString()
-                # Detection of Studio vs Free
-                # Studio returns full version with 'Studio' or feature access
-                version_str = str(status["version"])
-                status["edition"] = "Studio" if "Studio" in version_str else "Standard/Free"
+                status["edition"] = "Studio" if "Studio" in str(self._resolve.GetProductName()) else "Free"
 
                 self._current_project = self._resolve.GetProjectManager().GetCurrentProject()
                 if self._current_project:
@@ -142,7 +285,7 @@ class ResolveAdapter:
         """Checks if DaVinci Resolve process is running."""
         try:
             if self._system_os == "Darwin":
-                proc = subprocess.run(["pgrep", "-f", "DaVinci Resolve"], capture_output=True, text=True)
+                proc = subprocess.run(["pgrep", "-f", "DaVinci Resolve.app/Contents/MacOS/Resolve"], capture_output=True, text=True)
                 return proc.returncode == 0
             elif self._system_os == "Windows":
                 proc = subprocess.run(
@@ -157,37 +300,117 @@ class ResolveAdapter:
 
     def launch(self) -> Dict[str, Any]:
         """Launches DaVinci Resolve or brings it to the foreground if already running."""
+        app = self.app_path()
+        if not app:
+            return {"success": False, "error": "DaVinci Resolve is not installed on this computer."}
         try:
+            running = self.is_running()
             if self._system_os == "Darwin":
-                app_path = "/Applications/DaVinci Resolve/DaVinci Resolve.app"
-                if not os.path.exists(app_path):
-                    app_path = "/Applications/DaVinci Resolve.app"
-
-                if self.is_running():
-                    subprocess.run(["osascript", "-e", 'tell application "DaVinci Resolve" to activate'], check=False)
-                    self.connect()
-                    return {"success": True, "message": "DaVinci Resolve is running and brought to front."}
-
-                if os.path.exists(app_path):
-                    subprocess.Popen(["open", "-a", app_path])
-                    return {"success": True, "message": "Launching DaVinci Resolve..."}
-                else:
-                    subprocess.Popen(["open", "-a", "DaVinci Resolve"])
-                    return {"success": True, "message": "Launching DaVinci Resolve..."}
-
-            elif self._system_os == "Windows":
-                resolve_exe = r"C:\Program Files\Blackmagic Design\DaVinci Resolve\Resolve.exe"
-                if self.is_running():
-                    return {"success": True, "message": "DaVinci Resolve is already running."}
-                if os.path.exists(resolve_exe):
-                    subprocess.Popen([resolve_exe], creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-                    return {"success": True, "message": "Launching DaVinci Resolve..."}
-                return {"success": False, "error": "Resolve.exe not found at default install path."}
-
-            return {"success": False, "error": f"Unsupported OS: {self._system_os}"}
+                subprocess.Popen(["open", "-a", app])
+            elif not running:
+                subprocess.Popen([app], cwd=os.path.dirname(app), creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            return {"success": True, "message": "DaVinci Resolve is open." if running else "Launching DaVinci Resolve..."}
         except Exception as e:
             logger.error(f"Failed to launch DaVinci Resolve: {e}")
             return {"success": False, "error": str(e)}
+
+    def open_and_connect(self, wait: float = 90.0) -> bool:
+        """Opens DaVinci Resolve if it is closed and waits until it can be driven directly (Studio with
+        external scripting on). False: use the Scripts menu instead (prepare_menu_import)."""
+        if self.is_connected():
+            return True
+        if not self.app_path():
+            return False
+        was_running = self.is_running()
+        self.launch()
+        if self.is_free_edition():
+            return False
+        deadline = time.time() + (5.0 if was_running else wait)
+        opened_at = None
+        while time.time() < deadline:
+            if self.connect():
+                return True
+            if opened_at is None and self.is_running():
+                opened_at = time.time()
+            if opened_at and time.time() - opened_at > 45:   # open for a while and still not answering
+                break
+            time.sleep(2)
+        return False
+
+    # -------------------------------------------------------------
+    # FREE EDITION: Workspace > Scripts > AI Video Flow
+    # -------------------------------------------------------------
+    # Since 21.1 the Free edition takes no commands from other programs. It still imports timeline files and runs
+    # the scripts in its own Scripts menu, so the app leaves the finished timelines there and presses that menu item.
+    def scripts_dir(self) -> str:
+        if self._system_os == "Windows":
+            return os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "Blackmagic Design",
+                                "DaVinci Resolve", "Support", "Fusion", "Scripts", "Utility")
+        if self._system_os == "Darwin":
+            return os.path.expanduser("~/Library/Application Support/Blackmagic Design/DaVinci Resolve/Fusion/Scripts/Utility")
+        return os.path.expanduser("~/.local/share/DaVinciResolve/Fusion/Scripts/Utility")
+
+    def prepare_menu_import(self, timelines: List[Dict[str, str]], project_name: str = "") -> Dict[str, Any]:
+        """Writes the menu script that opens these timelines ([{name, file, lut}]) inside DaVinci Resolve.
+        restart_needed: DaVinci was already open before the menu item existed (it lists scripts when it starts)."""
+        if self.is_app_store():
+            return {"success": False, "app_store": True, "error": HELP_APP_STORE}
+        def q(v: Any) -> str:
+            return '"' + str(v or "").replace("\\", "\\\\").replace('"', '\\"').replace("\r", " ").replace("\n", " ") + '"'
+        rows = ",\n".join("  {name=%s, file=%s, lut=%s}" % (q(t["name"]), q(os.path.abspath(t["file"]).replace("\\", "/")),
+                                                              q(str(t.get("lut") or "").replace("\\", "/"))) for t in timelines)
+        body = (MENU_SCRIPT.replace("@PROJECT@", q(project_name or "AI Video Flow"))
+                .replace("@STAMP@", q(time.strftime("%d-%m %H.%M.%S"))).replace("@TIMELINES@", rows))
+        path = os.path.join(self.scripts_dir(), MENU_NAME + ".lua")
+        existed = os.path.isfile(path)
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path + ".tmp", "w", encoding="utf-8") as f:
+                f.write(body)
+            os.replace(path + ".tmp", path)
+        except OSError as e:
+            return {"success": False, "error": str(e)}
+        return {"success": True, "script": path, "restart_needed": not existed and self.is_running()}
+
+    def _press_menu_once(self) -> str:
+        """ok | closed | starting | missing (menu item not listed yet) | denied (macOS permission)"""
+        try:
+            if self._system_os == "Darwin":
+                res = subprocess.run(["osascript", "-e", _MAC_PRESS.replace("@NAME@", MENU_NAME)],
+                                     capture_output=True, text=True, timeout=60)
+                if res.returncode:
+                    err = res.stderr
+                    return "denied" if any(c in err for c in ("-1743", "-25211", "-1719", "assistive")) else "starting"
+                return res.stdout.strip() or "starting"
+            if self._system_os == "Windows":
+                import base64
+                code = base64.b64encode(_WIN_PRESS.replace("@NAME@", MENU_NAME).encode("utf-16-le")).decode()
+                res = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", code],
+                                     capture_output=True, text=True, timeout=60,
+                                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                lines = res.stdout.split()
+                return lines[-1] if lines else "starting"
+        except (OSError, subprocess.SubprocessError) as e:
+            logger.info(f"DaVinci menu: {e}")
+        return "starting"
+
+    def press_menu(self, wait: float = 100.0) -> str:
+        """Opens the prepared timelines by itself: waits until DaVinci is ready, then presses its menu item once.
+        A newer call replaces a waiting one. Returns ok, or why not (see _press_menu_once; also replaced)."""
+        self._press_id = my_id = getattr(self, "_press_id", 0) + 1
+        deadline, last = time.time() + wait, "closed"
+        while True:
+            last = self._press_menu_once()
+            if last in ("ok", "denied") or time.time() >= deadline:
+                return last
+            time.sleep(4)
+            if self._press_id != my_id:
+                return "replaced"
+
+    def allow_menu_access(self) -> None:
+        """macOS asks once whether this app may press buttons in other programs: open that page."""
+        if self._system_os == "Darwin":
+            subprocess.Popen(["open", "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"])
 
     def organize_bins_automatically(self) -> Dict[str, Any]:
         """Creates standard wedding / video editing bins in DaVinci Resolve Media Pool."""

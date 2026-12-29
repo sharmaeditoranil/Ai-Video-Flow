@@ -125,6 +125,15 @@ def _edl_reel_name(path: str, idx: int) -> str:
     return cleaned[:8].ljust(3, "X")
 
 
+def _edius_version(version: str) -> float:
+    """Newest first: 11 > X (10) > 9 > 8.5 > 7; an unknown one ("Pro", "Dongle") comes last."""
+    text = str(version or "").strip().lower()
+    m = re.search(r"\d+(?:\.\d+)?", text)
+    if m:
+        return float(m.group(0))
+    return 10.0 if re.search(r"(^|\s)x(\s|$)", text) else 0.0
+
+
 def _parse_edius_window_title(title: str) -> Dict[str, Any]:
     """Extracts EDIUS version and active project name from a Grass Valley EDIUS window title.
     Examples:
@@ -1122,7 +1131,7 @@ class EdiusAdapter:
 
         if self._system_os == "Windows":
             search_patterns = []
-            for drive in ("C", "D", "E", "F"):
+            for drive in "CDEFGH":
                 if os.path.exists(f"{drive}:\\"):
                     search_patterns.append(rf"{drive}:\Program Files\Grass Valley\EDIUS*\EDIUS*.exe")
                     search_patterns.append(rf"{drive}:\Program Files (x86)\Grass Valley\EDIUS*\EDIUS*.exe")
@@ -1130,7 +1139,9 @@ class EdiusAdapter:
             for pat in search_patterns:
                 for exe in glob.glob(pat):
                     low = exe.lower()
-                    if os.path.isfile(exe) and low not in seen_paths and "uninstall" not in low:
+                    # EDIUS.exe / EDIUS_X.exe is the editor; the folder also holds tools (EDIUSWatch, EDIUS Setup ...)
+                    main = re.fullmatch(r"edius[ _]?(\d+|x|pro|neo|broadcast|workgroup|elite)?\.exe", os.path.basename(low.replace("\\", "/")))
+                    if os.path.isfile(exe) and low not in seen_paths and main:
                         seen_paths.add(low)
                         ver = os.path.basename(os.path.dirname(exe)).replace("EDIUS", "").strip() or "Pro"
                         self._installed_apps.append({
@@ -1191,7 +1202,7 @@ class EdiusAdapter:
                     })
 
             if self._installed_apps:
-                self._installed_apps.sort(key=lambda x: x["version"], reverse=True)
+                self._installed_apps.sort(key=lambda x: _edius_version(x["version"]), reverse=True)
                 self._active_app = self._installed_apps[0]
             else:
                 self._active_app = None
@@ -1352,7 +1363,9 @@ class EdiusAdapter:
                 "manual_needed": True,
                 "edius_dir": output_dir,
                 "files": target_files,
-                "message": f"{len(target_files)} EDIUS timeline(s) ready in {output_dir}. Windows par EDIUS open karke File -> Import Project -> FCP XML se load karein.",
+                "message": (f"{len(target_files)} EDIUS timeline(s) taiyaar hain: {output_dir}. EDIUS sirf Windows par chalta hai, isliye yeh folder "
+                            "aur footage wali drive EDIUS wale PC par le jaiye. Wahan File > Import Project > FCP XML se kholiye. "
+                            "Clip offline dikhe to Restore Offline Clip me footage ka folder chuniye."),
             }
 
         # Always copy first file path to clipboard as instant zero-friction backup

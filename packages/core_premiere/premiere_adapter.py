@@ -57,6 +57,15 @@ def _js(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
+BRIDGE_FROM_YEAR = 2022      # the bridge extension needs Premiere Pro 22.0
+
+
+def _year(version: str) -> int:
+    """"2026" -> 2026, "CC 2019" -> 2019, "CC" -> 0 (so CC 2019 never counts as newer than 2026)."""
+    m = re.search(r"20\d\d", str(version or ""))
+    return int(m.group(0)) if m else 0
+
+
 class PremiereAdapter:
     """
     Manages detection, automation, and timeline import for Adobe Premiere Pro
@@ -74,7 +83,7 @@ class PremiereAdapter:
         self._installed_apps = self._detect_installed_apps()
         if self._installed_apps:
             # Sort newest first (e.g. 2026 > 2025 > 2024)
-            self._installed_apps.sort(key=lambda x: x["version"], reverse=True)
+            self._installed_apps.sort(key=lambda x: _year(x["version"]), reverse=True)
             self._active_app = self._installed_apps[0]
             running = self._running_paths()
             for app_info in self._installed_apps:  # several versions installed: use the one that is open
@@ -124,9 +133,13 @@ class PremiereAdapter:
                 out = subprocess.run(["pgrep", "-fl", "Adobe Premiere Pro"], capture_output=True, text=True).stdout
                 return [line.split(" ", 1)[1] for line in out.splitlines() if "/Contents/MacOS/Adobe Premiere Pro" in line]
             if self._system_os == "Windows":
-                out = subprocess.run(["wmic", "process", "where", "name='Adobe Premiere Pro.exe'", "get", "ExecutablePath"],
-                                     capture_output=True, text=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
-                return [line.strip() for line in out.splitlines()[1:] if line.strip()]
+                if len(self._installed_apps) < 2:
+                    return []                       # only matters when several versions are installed
+                out = subprocess.run(["powershell", "-NoProfile", "-Command",
+                                      "(Get-Process -Name 'Adobe Premiere Pro' -ErrorAction SilentlyContinue).Path"],
+                                     capture_output=True, text=True, timeout=15,
+                                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+                return [line.strip() for line in out.splitlines() if line.strip()]
         except Exception:
             pass
         return []
@@ -519,6 +532,12 @@ class PremiereAdapter:
         self.refresh()
         if not self._active_app:
             return {"success": False, "error": "Adobe Premiere Pro is not installed."}
+        year = _year(self._active_app["version"])
+        if 0 < year < BRIDGE_FROM_YEAR:
+            self.launch()
+            return {"success": False, "too_old": True,
+                    "error": f"{self._active_app['name']} opens, but timelines go in by themselves only from Premiere Pro "
+                             f"{BRIDGE_FROM_YEAR}. Here use File > Import and choose the XML."}
         installed = self.install_bridge()
         if not installed.get("success"):
             return installed

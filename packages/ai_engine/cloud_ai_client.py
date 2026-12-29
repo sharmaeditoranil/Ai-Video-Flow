@@ -1,9 +1,10 @@
 """
-AI Video Flow - Claude client (AI Smart Premium)
+AI Video Flow - Smart AI client
 
-All requests go to the license server's Claude relay (<server>/api/v1/ai). The app authenticates with
-its license key + machine id; the server checks the license, applies the admin's model and limits,
-and adds the real Anthropic API key. No API key is ever stored on the customer's computer.
+Smart AI runs on the editor's own AI account (see own_ai.py): Claude, ChatGPT or Antigravity through the vendor's own
+program, or Claude with the editor's own API key. Customers who bought a Smart AI pack earlier and have not connected
+an AI keep using the license server's Claude relay (<server>/api/v1/ai) until the pack is used up: the app
+authenticates with its license key + machine id, the server checks the license and adds the real API key.
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ import os
 import json
 import base64
 import logging
+from types import SimpleNamespace
 from typing import Dict, Any, List, Callable, Optional
 
 try:
@@ -19,6 +21,7 @@ try:
 except ImportError:  # the Android Reels app ships without the SDK; Smart AI then reports itself unavailable
     anthropic = None
 
+from packages.ai_engine import own_ai
 from packages.licensing.license_manager import license_manager
 
 logger = logging.getLogger("ai_video_flow.cloud_ai")
@@ -278,12 +281,22 @@ the voiceover ("" when unknown). Fill every field; use "", -1, [] or false when 
 """
 
 class CloudAIClient:
-    def _client(self) -> anthropic.Anthropic:
-        status = license_manager.get_status()
-        if not status["has_credits"]:
-            raise CloudAIError("Smart AI needs a Smart AI pack with weddings left (Pricing page).")
+    def route(self) -> str:
+        """"own" = the editor's connected AI program, "key" = their Claude API key, "relay" = an earlier Smart AI pack,
+        "" = no Smart AI (the app edits with its built-in offline AI)."""
+        if own_ai.ready():
+            if own_ai.kind() == "cli":
+                return "own"
+            return "key" if anthropic is not None else ""
+        return "relay" if anthropic is not None and license_manager.get_status()["has_credits"] else ""
+
+    def _client(self, route: str) -> anthropic.Anthropic:
+        if route == "key":
+            return anthropic.Anthropic(api_key=own_ai.api_key(), timeout=900.0, max_retries=2)
         if anthropic is None:
             raise CloudAIError("Smart AI is not available in this version of the app.")
+        if route != "relay":
+            raise CloudAIError("Connect your AI first (Settings → Your AI).")
         key, machine_id = license_manager.ai_credentials()
         return anthropic.Anthropic(
             api_key=key,
@@ -295,26 +308,52 @@ class CloudAIClient:
         )
 
     def _create(self, **params):
+        route = self.route()
+        if route == "own":
+            return self._ask_own(**params)
         try:
-            return self._client().beta.messages.create(
-                model=MODEL, betas=[FALLBACK_BETA], fallbacks="default", **params
-            )
+            client = self._client(route)
+            if route == "relay":
+                return client.beta.messages.create(model=MODEL, betas=[FALLBACK_BETA], fallbacks="default", **params)
+            model = own_ai.current()["model"] or own_ai.CLAUDE_API_DEFAULT
+            if not model.startswith("claude-haiku"):   # Haiku has no server-side fallback
+                params.update(betas=[FALLBACK_BETA], fallbacks="default")
+            params["output_config"] = {"effort": "medium", **(params.get("output_config") or {})}
+            with client.beta.messages.stream(model=model, **params) as stream:
+                response = stream.get_final_message()
+            if response.stop_reason == "schema_enforcement_failed":
+                raise CloudAIError("The AI returned an unreadable answer. Try again.")
+            return response
         except CloudAIError:
             raise
         except anthropic.AuthenticationError as e:
-            raise CloudAIError(f"License check failed: {_error_message(e)}")
+            raise CloudAIError("Your Claude API key was not accepted. Connect it again in Settings → Your AI."
+                               if route == "key" else f"License check failed: {_error_message(e)}")
         except anthropic.PermissionDeniedError as e:
             raise CloudAIError(_error_message(e))
         except anthropic.RateLimitError as e:
-            raise CloudAIError(f"Daily AI limit reached. {_error_message(e)}")
+            raise CloudAIError(f"{'Claude API' if route == 'key' else 'Daily AI'} limit reached. {_error_message(e)}")
         except anthropic.APIStatusError as e:
             raise CloudAIError(f"AI service error ({e.status_code}): {_error_message(e)}")
         except anthropic.APIConnectionError:
             raise CloudAIError("No internet connection to the AI service. Check your network and try again.")
 
+    @staticmethod
+    def _ask_own(messages, output_config=None, **_):
+        """A structured question on the editor's own AI program, in the shape of an API response."""
+        schema = ((output_config or {}).get("format") or {}).get("schema")
+        if not schema or len(messages) != 1:
+            raise CloudAIError("This request is not supported by the connected AI.")
+        try:
+            data = own_ai.ask(messages[0]["content"], schema)
+        except own_ai.OwnAIError as e:
+            raise CloudAIError(str(e))
+        return SimpleNamespace(stop_reason="end_turn", content=[SimpleNamespace(type="text", text=json.dumps(data, ensure_ascii=False))])
+
     def get_status(self) -> Dict[str, Any]:
-        st = license_manager.get_status()
-        return {"available": st["has_credits"] and anthropic is not None, "provider": "Smart AI (via license server)"}
+        route = self.route()
+        return {"available": bool(route), "route": route,
+                "provider": own_ai.label() if route in ("own", "key") else ("Smart AI pack" if route else "")}
 
     # ------------------------------------------------------------------
     # AI shot review for the wedding job
@@ -660,15 +699,18 @@ class CloudAIClient:
     ) -> str:
         """Runs one user turn to completion. `history` is extended in place so the chat keeps context.
         A tool may return {"_content": [blocks]} to hand back images (frames it looked at) instead of JSON."""
+        route = self.route()
+        if route == "own":
+            return self._own_turn(history, user_text, tools, execute, on_event, system_extra)
         history.append({"role": "user", "content": user_text})
         for _ in range(max_steps):
             response = self._create(
-                max_tokens=16000,
+                max_tokens=16000 if route == "relay" else 64000,
                 system=ASSISTANT_SYSTEM + system_extra,
                 tools=tools,
                 messages=history,
                 cache_control={"type": "ephemeral"},
-                output_config={"effort": "xhigh"},   # full Claude-Code-level reasoning for editing
+                output_config={"effort": "xhigh" if route == "relay" else "high"},   # full Claude-Code-level reasoning for editing
             )
             history.append({"role": "assistant", "content": response.content})
 
@@ -703,6 +745,30 @@ class CloudAIClient:
                     results.append({"type": "tool_result", "tool_use_id": tu.id, "content": f"Error: {e}", "is_error": True})
             history.append({"role": "user", "content": results})
         return "I stopped after many steps. Tell me what to do next."
+
+    def _own_turn(self, history, user_text, tools, execute, on_event, system_extra) -> str:
+        """The same turn on the editor's own AI program, which runs the tool loop itself. Earlier messages of the
+        chat go along as text; `history` keeps the plain exchange."""
+        earlier = _history_text(history)
+        prompt = (f"Conversation so far:\n{earlier}\n\nThe editor's new message:\n{user_text}" if earlier else user_text)
+        try:
+            reply = own_ai.run_agent(ASSISTANT_SYSTEM + system_extra, prompt, tools, execute, on_event=on_event)
+        except own_ai.OwnAIError as e:
+            raise CloudAIError(str(e))
+        history.append({"role": "user", "content": user_text})
+        history.append({"role": "assistant", "content": reply or "Done."})
+        return reply or "Done."
+
+
+def _history_text(history: List[Dict[str, Any]], last: int = 16, each: int = 3000) -> str:
+    lines = []
+    for m in history:
+        c = m.get("content")
+        if not isinstance(c, str):   # API blocks: only what was said, not the tool traffic
+            c = "\n".join(str(getattr(b, "text", "")) for b in c or [] if getattr(b, "type", "") == "text")
+        if c.strip():
+            lines.append(f"{'Editor' if m.get('role') == 'user' else 'You'}: {c.strip()[:each]}")
+    return "\n".join(lines[-last:])
 
 
 cloud_ai_client = CloudAIClient()

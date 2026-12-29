@@ -27,7 +27,7 @@ import traceback
 import logging
 import hmac
 from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
-from typing import Dict, Any, List, Optional, Tuple
+from typing import Callable, Dict, Any, List, Optional, Tuple
 
 # Ensure project root is in sys.path
 root_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -37,9 +37,11 @@ if root_dir not in sys.path:
 from packages.core_resolve.resolve_adapter import resolve_adapter
 from packages.core_premiere.premiere_adapter import premiere_adapter
 from packages.core_edius.edius_adapter import edius_adapter
+from packages.core_fcp.fcp_adapter import fcp_adapter
 from packages.licensing.updater import updater
 from packages.hyperframes_engine.hyperframes_service import hyperframes_service
 from packages.licensing.license_manager import license_manager
+from packages.ai_engine import own_ai
 from packages.ai_engine.cloud_ai_client import cloud_ai_client
 from installer.connect_all_engine import ConnectAllEngine
 
@@ -468,24 +470,21 @@ def send_to_resolve(plan_path: Optional[str] = None) -> Dict[str, Any]:
         with open(plan_path, "r", encoding="utf-8") as f:
             data = json.load(f)
 
-        # 2. Ensure DaVinci Resolve is running
-        if not resolve_adapter.is_running():
-            resolve_adapter.launch()
-            for _ in range(8):
-                time.sleep(1)
-                if resolve_adapter.connect():
-                    break
-
-        if not resolve_adapter.connect():
-            return {"success": False, "error": "DaVinci Resolve se connect nahi ho paya. Kripya DaVinci Resolve open karein."}
+        # 2. Open DaVinci Resolve; when it takes no commands (Free edition), its own menu opens the timelines
+        project_name = data.get("project_name") or f"AI_Video_Flow_{data.get('mode', 'Edit').capitalize()}"
+        by_menu = _resolve_by_menu(data.get("plans") or {}, project_name, data.get("ref_lut_path") or "") \
+            if not resolve_adapter.is_connected() else {}
+        if not resolve_adapter.app_path() and not resolve_adapter.is_connected():
+            return {"success": False, "error": by_menu.get("message") or "DaVinci Resolve is not installed on this computer."}
+        if not resolve_adapter.open_and_connect():
+            return _resolve_press(by_menu or _resolve_by_menu(data.get("plans") or {}, project_name),
+                                  lambda m, lv: logger.info(m))
+        _resolve_new_project(project_name)
 
         # 3. Ensure an active project exists
-        proj = None
-        if resolve_adapter._project_manager:
-            proj = resolve_adapter._project_manager.GetCurrentProject()
+        proj = resolve_adapter._current_project
         if not proj:
-            proj_name = f"AI_Video_Flow_{data.get('mode', 'Edit').capitalize()}"
-            resolve_adapter.create_project(proj_name)
+            resolve_adapter.create_project(project_name)
             proj = resolve_adapter._current_project
             if not proj:
                 return {"success": False, "error": "DaVinci Resolve me project create/open nahi ho saka."}
@@ -675,8 +674,110 @@ def prepare_plan_for_editors(plan: Dict[str, Any], out_dir: Optional[str] = None
     return done
 
 
+RESOLVE_DIR = "davinci_timelines"
+LAST_RESOLVE = "last_resolve.json"
+
+
+def _resolve_new_project(project_name: str) -> None:
+    """DaVinci just opened on an empty "Untitled Project": the wedding gets a project with its own name."""
+    try:
+        project = resolve_adapter._current_project
+        if project and (project.GetTimelineCount() or not project.GetName().startswith("Untitled Project")):
+            return
+        name = re.sub(r"[^\w\- ]+", "_", project_name or "").strip() or "AI Video Flow"
+        for n in (name, f"{name} {time.strftime('%d-%m %H.%M')}"):
+            if resolve_adapter.create_project(n).get("success"):
+                return
+    except Exception as e:
+        logger.info(f"New DaVinci project: {e}")
+
+
+def _resolve_by_menu(plans: Dict[str, Dict[str, Any]], project_name: str = "", lut: str = "") -> Dict[str, Any]:
+    """DaVinci Resolve that takes no commands from other programs (the Free edition, or Studio with external
+    scripting off): timeline files plus one item in its own menu, Workspace > Scripts > AI Video Flow."""
+    out_dir = os.path.join(OUTPUT_DIR, RESOLVE_DIR)
+    os.makedirs(out_dir, exist_ok=True)
+    timelines = []
+    for plan in plans.values():
+        if not isinstance(plan, dict) or not (plan.get("clips") or plan.get("tracks")):
+            continue
+        res = premiere_adapter.export_plan_to_premiere_xml(plan, output_dir=out_dir)     # FCP 7 XML: DaVinci reads the same file
+        if not res.get("success"):
+            continue
+        _add_voiceover_xml("", plan, res["xml_path"])
+        path = res["xml_path"].replace("_Premiere.xml", ".xml")
+        os.replace(res["xml_path"], path)
+        look = lut or str(plan.get("color_lut_path") or "")
+        timelines.append({"name": plan.get("sequence_name") or os.path.splitext(os.path.basename(path))[0], "file": path,
+                          "lut": look if look and os.path.isfile(look) else ""})
+    if not timelines:
+        return {"success": False, "files": [], "message": "No timeline could be written for DaVinci Resolve."}
+    try:
+        with open(os.path.join(OUTPUT_DIR, LAST_RESOLVE), "w", encoding="utf-8") as f:
+            json.dump({"timelines": timelines, "project_name": project_name}, f)
+    except OSError:
+        pass
+    return _resolve_menu_ready(timelines, project_name)
+
+
+def _resolve_menu_ready(timelines: List[Dict[str, str]], project_name: str) -> Dict[str, Any]:
+    n = len(timelines)
+    what = f"{n} timeline{'s' if n != 1 else ''} ready"
+    out = {"success": True, "files": [t["file"] for t in timelines], "needs_menu_click": True, "sent": False}
+    by_hand = f"File > Import > Timeline, folder {os.path.dirname(timelines[0]['file'])}"
+    if not resolve_adapter.app_path():
+        out["message"] = f"DaVinci Resolve is not installed on this computer. {what}: {by_hand}."
+        return out
+    menu = resolve_adapter.prepare_menu_import(timelines, project_name)
+    if not menu.get("success"):
+        out["message"] = f"DaVinci Resolve: {what}. In DaVinci, open a project, then {by_hand}. " + menu.get("error", "")
+        if menu.get("app_store"):
+            subprocess.Popen(["open", "-R", timelines[0]["file"]])
+    elif menu.get("restart_needed"):
+        out["message"] = (f"DaVinci Resolve: {what}. Only this first time, close DaVinci and open it again. "
+                          "Then open a project and click Workspace > Scripts > AI Video Flow.")
+        out["can_press"] = True
+    else:
+        out["message"] = f"DaVinci Resolve: {what}. Open a project and click Workspace > Scripts > AI Video Flow."
+        out["can_press"] = True
+    return out
+
+
+RESOLVE_WAIT_SECONDS = 15 * 60
+
+
+def _resolve_press(ready: Dict[str, Any], log: Callable[[str, str], None], wait: float = 100.0) -> Dict[str, Any]:
+    """Opens the prepared timelines in DaVinci without anybody importing anything; if DaVinci is not ready in time
+    (still loading, or it must be reopened once), keeps watching in the background."""
+    if not ready.get("can_press"):
+        return ready
+    opened = f"{len(ready['files'])} timeline{'s' if len(ready['files']) != 1 else ''} opened in DaVinci Resolve."
+
+    def finish(state: str) -> Dict[str, Any]:
+        if state == "ok":
+            return {**ready, "sent": True, "needs_menu_click": False, "message": opened}
+        if state == "denied":
+            resolve_adapter.allow_menu_access()
+            return {**ready, "message": "Turn on AI Video Flow in System Settings > Privacy & Security > Accessibility (only once), "
+                                        "then press 'Open again in editor'. Or in DaVinci click Workspace > Scripts > AI Video Flow."}
+        return ready
+
+    state = resolve_adapter.press_menu(5 if "close DaVinci" in ready["message"] else wait)
+    res = finish(state)
+    if not res.get("sent") and state not in ("denied", "replaced"):
+        res["message"] += " The timelines then open by themselves."
+
+        def later() -> None:
+            late = resolve_adapter.press_menu(RESOLVE_WAIT_SECONDS)
+            if late in ("ok", "denied"):
+                log(finish(late)["message"], "info" if late == "ok" else "warning")
+        threading.Thread(target=later, daemon=True).start()
+    return res
+
+
 def _export_plans(job_id: str, plans: Dict[str, Dict[str, Any]], target_nle: str, audio_path: str = "",
-                  markers: Optional[Dict[str, List[Dict[str, Any]]]] = None, project_name: str = "") -> Dict[str, Any]:
+                  markers: Optional[Dict[str, List[Dict[str, Any]]]] = None, project_name: str = "",
+                  look: str = "") -> Dict[str, Any]:
     """Builds every plan in the chosen editor(s). `markers` maps plan key -> [{"seconds", "name"}]."""
     for _plan in plans.values():
         try:
@@ -686,8 +787,15 @@ def _export_plans(job_id: str, plans: Dict[str, Dict[str, Any]], target_nle: str
             _log(job_id, f"Slow / fast motion could not be pre-rendered ({e}); those cuts play at normal speed.", "warning")
     # DaVinci Resolve: live Media Pool import + timelines
     created_resolve = []
+    resolve_by_menu: Dict[str, Any] = {}
     if target_nle in ("resolve", "both"):
+        if target_nle == "resolve" and resolve_adapter.app_path() and not resolve_adapter.is_connected():
+            _log(job_id, "Opening DaVinci Resolve…", "info")
+            resolve_by_menu = _resolve_by_menu(plans, project_name, look)     # ready in its Scripts menu before it starts
+            if resolve_adapter.open_and_connect():
+                _resolve_new_project(project_name)
         if resolve_adapter.is_connected():
+            resolve_by_menu = {}
             _log(job_id, "Importing footage into DaVinci Resolve Media Pool (bin: AI_Raw_Footage)...", "info")
             used = sorted({c["file_path"] for p in plans.values() for c in p.get("clips", []) if c.get("file_path")})
             items = resolve_adapter.import_media_files(used, bin_name="AI_Raw_Footage")
@@ -711,7 +819,10 @@ def _export_plans(job_id: str, plans: Dict[str, Dict[str, Any]], target_nle: str
                         resolve_adapter.apply_lut_to_timeline(p["color_lut_path"])
             resolve_adapter.save_project()
         else:
-            _log(job_id, "DaVinci Resolve is not connected — skipped the Resolve timelines (the plan is saved).", "warning")
+            resolve_by_menu = resolve_by_menu or _resolve_by_menu(plans, project_name, look)
+            if target_nle == "resolve" or resolve_adapter.is_running():
+                resolve_by_menu = _resolve_press(resolve_by_menu, lambda m, lv: _log(job_id, "  " + m, lv))
+            _log(job_id, "  " + resolve_by_menu["message"], "info" if resolve_by_menu.get("success") else "warning")
 
     # Adobe Premiere Pro: FCP XML
     created_premiere = []
@@ -746,7 +857,7 @@ def _export_plans(job_id: str, plans: Dict[str, Dict[str, Any]], target_nle: str
             seq_name = p.get("sequence_name") or f"EDIUS_{p_key}"
             xml_out = os.path.join(edius_dir, f"{seq_name}_EDIUS.xml")
             res = edius_adapter.export_plan_to_edius_xml(
-                plan=p, output_xml_path=xml_out, audio_file_path=audio_path, sequence_name=seq_name,
+                plan=p, output_xml_path=xml_out, audio_file_path=p.get("audio") or audio_path, sequence_name=seq_name,
                 aspect_ratio=p.get("aspect_ratio", "16:9"), broll_clips=p.get("broll_clips"),
             )
             if res.get("success"):
@@ -770,21 +881,43 @@ def _export_plans(job_id: str, plans: Dict[str, Dict[str, Any]], target_nle: str
                     _log(job_id, f"  🟡 EDIUS: {sent['message']}", "warning" if sent.get("needs_admin") else "info")
                 if sent.get("needs_project"):
                     _edius_send_when_ready(job_id, created_edius, created_edius_edls)
+                if sent.get("manual_needed") and target_nle == "edius" and platform.system() == "Darwin":
+                    subprocess.Popen(["open", "-R", created_edius[0]])   # EDIUS runs on Windows: show the files to take along
+
+    # Final Cut Pro (Mac): one FCPXML with every timeline, opened straight into its own library
+    created_fcp: List[str] = []
+    if target_nle == "fcp" or (target_nle == "both" and fcp_adapter.app_path()):
+        _log(job_id, "Preparing the timelines for Final Cut Pro…", "info")
+        made = _write_fcp(job_id, plans, project_name)
+        if made.get("success"):
+            created_fcp = [made["path"]]
+            if target_nle == "fcp" or fcp_adapter.is_running():
+                _log(job_id, "Opening Final Cut Pro…", "info")
+                made = fcp_adapter.open_timelines(made)
+        _log(job_id, "  " + (made.get("message") or made.get("error") or f"Final Cut Pro file ready: {made.get('path')}"),
+             "info" if made.get("success") else "warning")
 
     _progress(job_id, 100)
     summary = []
+    if created_fcp:
+        summary.append("a Final Cut Pro library")
     if created_resolve:
         summary.append(f"{len(created_resolve)} in DaVinci Resolve")
+    elif resolve_by_menu.get("files"):
+        summary.append(f"{len(resolve_by_menu['files'])} for DaVinci Resolve")
     if created_premiere:
         summary.append(f"{len(created_premiere)} XMLs in Adobe Premiere Pro")
     if created_edius:
         summary.append(f"{len(created_edius)} XML/EDLs for Grass Valley EDIUS")
     _log(job_id, f"Done! Created {' & '.join(summary)}." if summary else "Analysis complete. Plan file is ready.", "info")
-    return {"timelines_created": created_resolve, "premiere_xmls": created_premiere, "edius_xmls": created_edius, "edius_edls": created_edius_edls, "plans": plans}
+    return {"timelines_created": created_resolve, "resolve_files": resolve_by_menu.get("files") or [], "premiere_xmls": created_premiere, "edius_xmls": created_edius, "edius_edls": created_edius_edls,
+            "fcp_files": created_fcp, "plans": plans}
 
 
 LAST_PREMIERE = "last_premiere.json"
 LAST_EDIUS = "last_edius.json"
+LAST_FCP = "last_fcp.json"
+FCP_DIR = "final_cut"
 EDIUS_WAIT_SECONDS = 15 * 60
 
 
@@ -836,6 +969,44 @@ def send_to_premiere() -> Dict[str, Any]:
     return premiere_adapter.open_timelines(last.get("xmls") or [], project_name=last.get("project_name") or "AI_Video_Flow")
 
 
+def _write_fcp(job_id: str, plans: Dict[str, Dict[str, Any]], project_name: str) -> Dict[str, Any]:
+    """The timelines as one FCPXML. Built from the same XML Premiere Pro gets, so both programs show the same edit."""
+    out_dir = os.path.join(OUTPUT_DIR, FCP_DIR)
+    parts = os.path.join(out_dir, "xml")
+    xmls = []
+    for plan in plans.values():
+        if not isinstance(plan, dict) or not (plan.get("clips") or plan.get("tracks")):
+            continue
+        res = premiere_adapter.export_plan_to_premiere_xml(plan, output_dir=parts)
+        if res.get("success"):
+            _add_voiceover_xml(job_id, plan, res["xml_path"])
+            xmls.append(res["xml_path"])
+    if not xmls:
+        return {"success": False, "error": "No timeline could be written for Final Cut Pro."}
+    try:
+        made = fcp_adapter.export(xmls, out_dir, project_name)
+    except Exception as e:
+        logger.exception("Final Cut Pro export")
+        return {"success": False, "error": f"Final Cut Pro timelines could not be written: {e}"}
+    if made.get("success"):
+        try:
+            with open(os.path.join(OUTPUT_DIR, LAST_FCP), "w", encoding="utf-8") as f:
+                json.dump(made, f)
+        except OSError:
+            pass
+    return made
+
+
+def send_to_fcp() -> Dict[str, Any]:
+    """'Open again': the last job's timelines in Final Cut Pro."""
+    try:
+        with open(os.path.join(OUTPUT_DIR, LAST_FCP), encoding="utf-8") as f:
+            last = json.load(f)
+    except (OSError, ValueError):
+        return {"success": False, "error": "No Final Cut Pro timelines yet. Choose Final Cut Pro and make the edit first."}
+    return fcp_adapter.open_timelines(last)
+
+
 def send_to_edius(prefer_edl: bool = False) -> Dict[str, Any]:
     """'Send again': sends the last exported EDIUS XML/EDL directly into any open EDIUS window (normal or ANY dongle)."""
     xmls: List[str] = []
@@ -862,7 +1033,7 @@ def send_to_edius(prefer_edl: bool = False) -> Dict[str, Any]:
             sname = pv.get("sequence_name") or f"EDIUS_{pk}"
             xout = os.path.join(edius_dir, f"{sname}_EDIUS.xml")
             r = edius_adapter.export_plan_to_edius_xml(
-                plan=pv, output_xml_path=xout, audio_file_path=pdata.get("audio"),
+                plan=pv, output_xml_path=xout, audio_file_path=pv.get("audio") or pdata.get("audio"),
                 sequence_name=sname, aspect_ratio=pv.get("aspect_ratio", "16:9"),
                 broll_clips=pv.get("broll_clips"),
             )
@@ -1252,6 +1423,49 @@ def extract_and_apply_reference_look(job_id: str, ref_video_path: str, target_nl
         return None
 
 
+FILM_SECONDS = {"teaser": 60.0, "highlight": 240.0, "reel": 30.0, "same_day": 150.0}
+
+
+def plan_with_song(fmt: str, analyzed: List[Dict[str, Any]], audio_path: str, music_info: Optional[Dict[str, Any]], seconds: float,
+                   beat_times: Optional[List[float]] = None, instructions: str = "", ref_video_path: Optional[str] = None,
+                   edit_plan: Optional[Dict[str, Any]] = None, story_mode: Optional[str] = "wedding", **extra: Any) -> Dict[str, Any]:
+    """One film (teaser / highlight / reel / same_day) on the part of the song that suits its length: a teaser gets the
+    strongest minute, a long film gets the chorus again instead of silence."""
+    from packages.ai_engine.song_fit import fit_song
+    from packages.ai_engine.story_planner import asked_seconds, edit_check, story_planner
+    seconds = float(asked_seconds(instructions, fmt) or seconds)
+    if fmt == "reel":
+        seconds = min(90.0, seconds)
+    song = audio_path if audio_path and os.path.isfile(audio_path) else ""
+    if song and music_info:
+        song, music_info = fit_song(song, music_info, seconds, os.path.join(OUTPUT_DIR, "songs"))
+        beat_times = music_info.get("beat_times") or beat_times
+    kw = dict(beat_times=beat_times, music_info=music_info, target_duration=seconds, instructions=instructions,
+              ref_video_path=ref_video_path, edit_plan=edit_plan, **extra)
+    if fmt == "highlight":
+        plan = story_planner.plan_highlight(analyzed, story_mode=story_mode, **kw)
+    elif fmt == "reel":
+        plan = story_planner.plan_reel(analyzed, **kw)
+    elif fmt == "same_day":
+        plan = story_planner.plan_same_day_edit(analyzed, **kw)
+    else:
+        plan = story_planner.plan_teaser(analyzed, story_mode=story_mode, **kw)
+    if song:
+        plan["audio"] = song
+    plan["edit_check"] = edit_check(plan.get("clips") or [], analyzed, seconds, beat_times)
+    return plan
+
+
+def _edit_report(plan: Dict[str, Any], analyzed: List[Dict[str, Any]]) -> str:
+    c = plan.get("edit_check") or {}
+    text = f"✅ {plan.get('sequence_name')}: {c.get('seconds')}s · {c.get('shots')} shots from {c.get('angles')} different angles"
+    if c.get("on_beat") is not None:
+        text += f" · {c['on_beat']}% of the cuts on the beat"
+    if c.get("seconds") and c["seconds"] < 0.9 * float(c.get("target") or 0):
+        text += f" (these {len(analyzed)} clips are good for this length; more would repeat the same shots)"
+    return text
+
+
 def wedding_job(job_id: str, folder: str, audio_path: str, formats: List[str], target_nle: str = "resolve", mode: str = "wedding",
                 ref_video: str = "", instructions: str = "", tier: str = "free", ai_music: bool = False, voiceover: str = "",
                 same_day: bool = False, deliver: str = "editor") -> None:
@@ -1269,13 +1483,16 @@ def wedding_job(job_id: str, folder: str, audio_path: str, formats: List[str], t
 
         is_premium = (tier == "premium")
         if is_premium:
-            license_manager.refresh()
-            status = license_manager.get_status()
-            if not status.get("has_credits"):
-                raise RuntimeError(status.get("error") or "AI Smart Premium needs an active license with wedding credits "
-                                   "(Settings → License). Or untick 'AI shot review' to run the free local edit.")
-            _log(job_id, "👑 AI Smart Premium: Smart AI will review your shots after the local analysis.", "info")
-        else:
+            if cloud_ai_client.route() == "relay":
+                license_manager.refresh()
+            ai = cloud_ai_client.get_status()
+            is_premium = ai["available"]
+            if is_premium:
+                _log(job_id, f"🧠 Smart AI is on ({ai['provider']}): it looks at your shots after the local analysis.", "info")
+            else:
+                _log(job_id, "Smart AI is not connected, so the built-in offline AI makes this edit. "
+                             "Connect your AI in Settings → Your AI.", "warning")
+        if not is_premium:
             _log(job_id, "Local mode: everything runs on this computer.", "info")
 
         _log(job_id, f"Scanning footage folder: {folder} (Workflow: {mode.upper()})", "info")
@@ -1336,11 +1553,21 @@ def wedding_job(job_id: str, folder: str, audio_path: str, formats: List[str], t
         from packages.ai_engine import multicam_sync
         multicam = False
         if mode == "wedding" and videos:
+            from packages.ai_engine import shot_prep
+            try:
+                analyzed, old_edits = shot_prep.prepare(analyzed, os.path.join(in_clip_trimmer.cache_dir, "looks"))
+                for c in old_edits:
+                    _log(job_id, f"✋ {os.path.basename(c['file_path'])} is a finished video, not raw footage - left out of the edit.", "info")
+            except Exception as e:
+                _log(job_id, f"Angle check skipped: {e}", "warning")
             sync_report = multicam_sync.sync(analyzed, folder)
             multicam = len(sync_report["cameras"]) > 1
             if multicam:
                 _log(job_id, "Matching the cameras by their sound (songs, speeches, crowd)…", "info")
                 multicam_sync.audio_place_wedding(analyzed, sync_report)
+            reordered = 0 if multicam else shot_prep.fix_shoot_order(analyzed)
+            if reordered:
+                _log(job_id, f"🔢 {reordered} clips carry the date of the copy, not of the shoot - their file numbers give the order.", "info")
             analyzed.sort(key=lambda c: c.get("abs_start", 0))
             from packages.ai_engine.in_clip_trimmer import label_moments
             relabelled = label_moments(analyzed)
@@ -1437,7 +1664,9 @@ def wedding_job(job_id: str, folder: str, audio_path: str, formats: List[str], t
                 credit_used, story_note = False, ""
             else:
                 credit_used, story_note = ai_review_clips(job_id, analyzed, instructions, os.path.basename(folder))
-            if ai_music or voiceover:
+            if (ai_music or voiceover) and not license_manager.get_status().get("has_credits"):
+                _log(job_id, "AI music and voiceover need a Smart AI pack - add your own song or voice file instead.", "warning")
+            elif ai_music or voiceover:
                 music_file, voice_path, voice_seconds = smart_audio(
                     job_id, mode, formats, analyzed, instructions, story_note,
                     ai_music and not (audio_path and os.path.isfile(audio_path)), voiceover)
@@ -1446,7 +1675,7 @@ def wedding_job(job_id: str, folder: str, audio_path: str, formats: List[str], t
                 if (music_file or voice_path) and not credit_used:
                     _use_credit(job_id, os.path.basename(folder))
         elif ai_music or voiceover:
-            _log(job_id, "AI music and voiceover are part of Smart AI packs - tick Smart AI to use them.", "warning")
+            _log(job_id, "AI music and voiceover need a Smart AI pack - add your own song or voice file instead.", "warning")
 
         # 2.4. Vows & speeches (wedding): the most emotional spoken lines, automatic
         if mode == "wedding" and not quick:
@@ -1540,7 +1769,7 @@ def wedding_job(job_id: str, folder: str, audio_path: str, formats: List[str], t
             if desired_specs:
                 if not credit_used:
                     credit_used = _use_credit(job_id, os.path.basename(folder))
-                _log(job_id, "🧠 Smart AI Director (Claude-Code Engine · xhigh reasoning) is taking full creative control…", "info")
+                _log(job_id, f"🧠 Smart AI Director ({cloud_ai_client.get_status()['provider']}) is taking full creative control…", "info")
                 director_built_keys, director_exported_keys, director_reply = _run_claude_code_director_build(
                     job_id=job_id,
                     mode=mode,
@@ -1626,20 +1855,13 @@ def wedding_job(job_id: str, folder: str, audio_path: str, formats: List[str], t
                             _log(job_id, f"  📝 {ep['director_note']}", "info")
                 except Exception as e:
                     _log(job_id, f"Story plan from the built-in wedding template ({e})", "warning")
-            if "teaser" in missing_wedding:
-                plans["teaser"] = story_planner.plan_teaser(analyzed, instructions=instructions, ref_video_path=ref_video, beat_times=beat_times,
-                                                            story_mode="wedding", edit_plan=edit_plans.get("teaser"), music_info=music_info)
-            if "highlight" in missing_wedding:
-                plans["highlight"] = story_planner.plan_highlight(
-                    analyzed, beat_times=beat_times, ref_video_path=ref_video, instructions=instructions,
-                    story_mode="wedding", edit_plan=edit_plans.get("highlight"), music_info=music_info
-                )
-            if "reel" in missing_wedding:
-                plans["reel"] = story_planner.plan_reel(analyzed, beat_times=beat_times, instructions=instructions,
-                                                        ref_video_path=ref_video, music_info=music_info)
-            if "same_day" in missing_wedding:
-                plans["same_day"] = story_planner.plan_same_day_edit(analyzed, beat_times=beat_times, instructions=instructions,
-                                                                     ref_video_path=ref_video, music_info=music_info)
+            for fmt in ("teaser", "highlight", "reel", "same_day"):
+                if fmt not in missing_wedding:
+                    continue
+                plans[fmt] = plan_with_song(fmt, analyzed, audio_path, music_info, FILM_SECONDS[fmt],
+                                            beat_times=beat_times, instructions=instructions, ref_video_path=ref_video,
+                                            edit_plan=edit_plans.get(fmt))
+                _log(job_id, "  " + _edit_report(plans[fmt], analyzed), "info")
 
         for key, p in plans.items():
             if p.get("tracks"):
@@ -1698,7 +1920,7 @@ def wedding_job(job_id: str, folder: str, audio_path: str, formats: List[str], t
         why_markers = {k: p["markers"] for k, p in plans_to_export.items() if isinstance(p, dict) and p.get("markers")}
         if plans_to_export:
             result = _export_plans(job_id, plans_to_export, target_nle, audio_path, markers=why_markers or None,
-                                   project_name=os.path.basename(folder.rstrip("/\\")))
+                                   project_name=os.path.basename(folder.rstrip("/\\")), look=ref_lut_path or "")
         else:
             _progress(job_id, 100)
             result = {"timelines_created": list(director_exported_keys), "plans": plans}
@@ -2024,7 +2246,7 @@ def _run_claude_code_director_build(
 def reedit_timeline_job(job_id: str, prompt: str, target_timeline: str = "all", target_nle: str = "", ref_video_input: str = "") -> None:
     """Smart AI re-edits like a human editor (looks at the footage, the song and the reference, then cuts).
     Without Smart AI (or if it fails before cutting) the rule-based re-edit below runs instead."""
-    if not (license_manager.get_status().get("has_credits") and cloud_ai_client.get_status().get("available")):
+    if not cloud_ai_client.get_status().get("available"):
         return _reedit_rules_job(job_id, prompt, target_timeline, target_nle, ref_video_input)
     built = []
     steps = [0]
@@ -2098,7 +2320,7 @@ def reedit_timeline_job(job_id: str, prompt: str, target_timeline: str = "all", 
 def _reedit_rules_job(job_id: str, prompt: str, target_timeline: str = "all", target_nle: str = "", ref_video_input: str = "") -> None:
     """Intelligently modifies and re-exports an existing project timeline based on user instructions and reference video."""
     try:
-        from packages.ai_engine.story_planner import story_planner, parse_prompt_directives
+        from packages.ai_engine.story_planner import story_planner, asked_seconds, parse_prompt_directives
         from packages.ai_engine.beat_analyzer import beat_analyzer
 
         # 1. Locate the latest plan
@@ -2228,14 +2450,17 @@ def _reedit_rules_job(job_id: str, prompt: str, target_timeline: str = "all", ta
 
         # Re-cut Teaser
         if target_key in ("all", "teaser") and ("teaser" in plans or mode in ("wedding", "reels")):
-            t_dur = req_dur if req_dur else (30.0 if "30s" in prompt.lower() else 45.0 if "45s" in prompt.lower() else 60.0)
+            t_dur = asked_seconds(prompt, "teaser") or (30.0 if "30s" in prompt.lower() else 45.0 if "45s" in prompt.lower() else 60.0)
             is_vert = directives.get("is_vertical", mode == "reels")
             _log(job_id, f"Re-cutting Teaser ({int(t_dur)}s, Pacing: {pacing})…", "info")
-            new_teaser = story_planner.plan_teaser(analyzed, target_duration=t_dur, is_vertical=is_vert,
-                                                   instructions=prompt, ref_video_path=ref_video, beat_times=beat_times,
-                                                   story_mode="wedding" if mode == "wedding" else None, music_info=music_info)
+            if mode == "wedding":
+                new_teaser = plan_with_song("teaser", analyzed, audio_path, music_info, t_dur, beat_times=beat_times, instructions=prompt,
+                                            ref_video_path=ref_video, is_vertical=is_vert)
+            else:
+                new_teaser = story_planner.plan_teaser(analyzed, target_duration=t_dur, is_vertical=is_vert, instructions=prompt,
+                                                       ref_video_path=ref_video, beat_times=beat_times, story_mode=None, music_info=music_info)
             new_teaser["sequence_name"] = f"01_Wedding_Teaser_v2_{int(t_dur)}s"
-            if audio_path and os.path.isfile(audio_path):
+            if audio_path and os.path.isfile(audio_path) and not new_teaser.get("audio"):
                 new_teaser["audio"] = audio_path
                 if beat_times:
                     moved = _snap_to_beats(new_teaser, beat_times)
@@ -2246,13 +2471,16 @@ def _reedit_rules_job(job_id: str, prompt: str, target_timeline: str = "all", ta
 
         # Re-cut Highlight
         if target_key in ("all", "highlight") and ("highlight" in plans or mode in ("wedding", "youtube", "music_video")):
-            h_dur = req_dur if req_dur else (180.0 if "3 min" in prompt.lower() else 120.0 if "2 min" in prompt.lower() else 240.0)
+            h_dur = asked_seconds(prompt, "highlight") or (180.0 if "3 min" in prompt.lower() else 120.0 if "2 min" in prompt.lower() else 240.0)
             _log(job_id, f"Re-cutting Highlight ({round(h_dur/60, 1)}min, Pacing: {pacing})…", "info")
-            new_hl = story_planner.plan_highlight(analyzed, beat_times=beat_times, target_duration=h_dur,
-                                                  ref_video_path=ref_video, instructions=prompt,
-                                                  story_mode="wedding" if mode == "wedding" else None, music_info=music_info)
-            new_hl["sequence_name"] = f"02_Cinematic_Highlight_v2"
-            if audio_path and os.path.isfile(audio_path):
+            if mode == "wedding":
+                new_hl = plan_with_song("highlight", analyzed, audio_path, music_info, h_dur, beat_times=beat_times, instructions=prompt,
+                                        ref_video_path=ref_video)
+            else:
+                new_hl = story_planner.plan_highlight(analyzed, beat_times=beat_times, target_duration=h_dur, ref_video_path=ref_video,
+                                                      instructions=prompt, story_mode=None, music_info=music_info)
+            new_hl["sequence_name"] = "02_Cinematic_Highlight_v2"
+            if audio_path and os.path.isfile(audio_path) and not new_hl.get("audio"):
                 new_hl["audio"] = audio_path
                 if beat_times:
                     moved = _snap_to_beats(new_hl, beat_times)
@@ -2302,7 +2530,8 @@ def _reedit_rules_job(job_id: str, prompt: str, target_timeline: str = "all", ta
         # 7. Export updated plans to target NLE
         export_targets = updated_plans if updated_plans else plans
         why = {k: p["markers"] for k, p in export_targets.items() if isinstance(p, dict) and p.get("markers")}
-        res = _export_plans(job_id, export_targets, target_nle, audio_path, markers=why or None, project_name=f"{project_name}_v2")
+        res = _export_plans(job_id, export_targets, target_nle, audio_path, markers=why or None, project_name=f"{project_name}_v2",
+                            look=ref_lut_path or "")
         res["plan_file"] = new_plan_file
         res["reedit_prompt"] = prompt
 
@@ -2398,7 +2627,8 @@ def find_vow_lines(job_id: str, analyzed: List[Dict[str, Any]], is_premium: bool
 
     speech = sorted(speech, key=rank, reverse=True)[:VOW_CANDIDATES]
     local_ok = ai_audio.local_transcription_available()
-    if not is_premium and not local_ok:
+    cloud_ok = is_premium and cloud_ai_client.route() == "relay"   # speech-to-text on the server is part of the packs
+    if not cloud_ok and not local_ok:
         _log(job_id, "Vows: offline transcription is not installed in this version — skipped.", "warning")
         return 0
     cache_dir = os.path.join(in_clip_trimmer.cache_dir, "transcripts")
@@ -2408,7 +2638,7 @@ def find_vow_lines(job_id: str, analyzed: List[Dict[str, Any]], is_premium: bool
     done = 0
     for c in speech:
         key = review_cache_key(c)
-        cache = os.path.join(cache_dir, f"{key}.json") if key else None
+        cache = os.path.join(cache_dir, f"{key}_v2.json") if key else None
         tx = None
         if cache and os.path.isfile(cache):
             try:
@@ -2420,7 +2650,7 @@ def find_vow_lines(job_id: str, analyzed: List[Dict[str, Any]], is_premium: bool
             a = float(c.get("full_in_seconds", 0) or 0)
             b = min(float(c.get("full_out_seconds", c.get("duration", 0)) or 0), a + 90.0)
             try:
-                if is_premium and not cloud_failed:
+                if cloud_ok and not cloud_failed:
                     tx = ai_audio.transcribe(c["file_path"], a, b)
                     tx["engine"] = "smart_ai"
             except Exception as e:
@@ -2445,6 +2675,8 @@ def find_vow_lines(job_id: str, analyzed: List[Dict[str, Any]], is_premium: bool
                     pass
         c["transcript"] = {"lines": ai_audio.split_lines(tx.get("words") or []), "language": tx.get("language"),
                            "engine": tx.get("engine")}
+        if (c["transcript"]["lines"] or tx.get("engine") != "failed") and not any(ai_audio.clear_line(x) for x in c["transcript"]["lines"]):
+            c["speech_unclear"] = True                          # song or crowd noise: never played as spoken words
         done += 1
         if done % 5 == 0:
             _log(job_id, f"  Vows: {done}/{len(speech)} speech clips transcribed", "info")
@@ -2455,7 +2687,7 @@ def find_vow_lines(job_id: str, analyzed: List[Dict[str, Any]], is_premium: bool
         roles = set(c.get("people_roles") or [])
         bonus = 10.0 if c.get("couple_in_shot") else (6.0 if roles & FAMILY else 0.0)
         for ln in (c.get("transcript") or {}).get("lines", []):
-            if not 1.2 <= ln["end"] - ln["start"] <= 8.0:
+            if not 1.2 <= ln["end"] - ln["start"] <= 8.0 or not ai_audio.clear_line(ln):
                 continue
             i = len(candidates)
             clip_of[i] = c
@@ -2533,7 +2765,7 @@ def ai_review_clips(job_id: str, analyzed: List[Dict[str, Any]], instructions: s
     if todo:
         _log(job_id, f"🧠 Smart AI will review {len(todo)} new shots"
                      + (f" ({cached} already reviewed earlier, reused free)" if cached else "")
-                     + " · uses 1 Smart AI wedding credit", "info")
+                     + (" · uses 1 Smart AI wedding credit" if cloud_ai_client.route() == "relay" else ""), "info")
         sheets = []
         for c in todo:
             jpeg, times = contact_sheet(c)
@@ -2577,7 +2809,7 @@ def ai_review_clips(job_id: str, analyzed: List[Dict[str, Any]], instructions: s
         if errors:
             _log(job_id, f"Smart AI review: {len(errors)} batch(es) failed, those clips keep the local grade ({errors[0][:160]})", "warning")
     elif cached:
-        _log(job_id, f"🧠 Smart AI review reused for all {cached} shots (no new credit)", "info")
+        _log(job_id, f"🧠 Smart AI review reused for all {cached} shots", "info")
 
     for c in analyzed:
         c.pop("_review_key", None)
@@ -2599,6 +2831,8 @@ def ai_review_clips(job_id: str, analyzed: List[Dict[str, Any]], instructions: s
 
 
 def _use_credit(job_id: str, job_name: str) -> bool:
+    if cloud_ai_client.route() != "relay":
+        return True   # the editor's own AI: nothing to count
     credit = license_manager.consume_wedding_credit(job_name=f"Wedding: {job_name}")
     if credit.get("success"):
         left = "unlimited" if credit.get("unlimited") else credit.get("credits_remaining")
@@ -2677,7 +2911,9 @@ DIRECTOR_TOOLS: List[Dict[str, Any]] = [
                     "act = exact active subject-movement/acting window [start, end] with waiting heads & idle tails removed, "
                     "has_act = true when real actor/subject movement was detected vs static, motion = 1s subject-motion curve 0-100, "
                     "peak moment, shot type from face size, quality 0-100, ws = wedding score 0-100, ritual moment, camera move, "
-                    "face count, audio type, people = named roles like bride / groom / couple, tier A hero / B usable / C reject). "
+                    "face count, audio type, people = named roles like bride / groom / couple, tier A hero / B usable / C reject, "
+                    "angle = camera set-up number: clips with the same number look alike, so do not put them side by side or "
+                    "repeat one often; face_visible = false means a hand or object hides the face at the peak, so avoid it for a hero shot). "
                     "Prefer A shots with has_act=true and cut strictly inside `act`! "
                     "Use the index with director_view_clips and director_build_timeline.",
      "input_schema": {"type": "object", "properties": {
@@ -2716,7 +2952,7 @@ DIRECTOR_TOOLS: List[Dict[str, Any]] = [
     {"name": "director_build_timeline",
      "description": "CUT the edit: builds a studio-grade timeline from your own shot list with acting-only trim guard, "
                     "audio-matched transitions, cinema video effects, automatic matched transition/FX stereo SFX track, and "
-                    "automatic color balancing, then saves it and sends it to DaVinci Resolve / Premiere Pro / EDIUS. "
+                    "automatic color balancing, then saves it and sends it to DaVinci Resolve / Premiere Pro / EDIUS / Final Cut Pro. "
                     "Each cut specifies EITHER clip (index from director_list_clips) OR file_path (a custom video/title/motion-graphic "
                     "rendered in AVF_WORK via run_code!), plus in / out in SOURCE seconds, optional speed_percent, transition, fx, sfx, and role.",
      "input_schema": {"type": "object", "properties": {
@@ -2749,7 +2985,7 @@ DIRECTOR_TOOLS: List[Dict[str, Any]] = [
              "required": ["in", "out"]}},
          "markers": {"type": "array", "items": {"type": "object", "properties": {
              "seconds": {"type": "number"}, "name": {"type": "string"}}, "required": ["seconds", "name"]}},
-         "editor": {"type": "string", "enum": ["project", "resolve", "premiere", "edius", "both", "none"], "default": "project"}},
+         "editor": {"type": "string", "enum": ["project", "resolve", "premiere", "edius", "fcp", "both", "none"], "default": "project"}},
          "required": ["key", "cuts"]}},
     {"name": "director_auto_edit",
      "description": "FAST FIRST DRAFT with the app's wedding Story Director: builds a whole teaser / highlight / reel / "
@@ -2766,7 +3002,7 @@ DIRECTOR_TOOLS: List[Dict[str, Any]] = [
              "mood": {"type": "string", "enum": ["hook", "calm", "energy", "emotion"]},
              "cut_min": {"type": "number"}, "cut_max": {"type": "number"}}, "required": ["name", "seconds", "mood"]}},
          "key": {"type": "string", "description": "timeline key to save as (default = format)"},
-         "editor": {"type": "string", "enum": ["project", "resolve", "premiere", "edius", "both", "none"], "default": "project"}},
+         "editor": {"type": "string", "enum": ["project", "resolve", "premiere", "edius", "fcp", "both", "none"], "default": "project"}},
          "required": ["format"]}},
     {"name": "director_render_video",
      "description": "Render a timeline to a real video file on this computer (cuts, speed, colour, transitions, effects, "
@@ -2938,6 +3174,7 @@ def director_call(name: str, args: Dict[str, Any], job_id: str = "") -> Any:
                          "has_act": bool(c.get("has_subject_action", True)),
                          "motion": (c.get("motion_curve") or [])[:24],
                          "peak": c.get("action_peak_seconds"), "shot": c.get("shot_type", ""),
+                         "angle": c.get("setup"), "face_visible": c.get("face_at_peak"),
                          "q": c.get("quality_score"), "ws": c.get("wedding_score"),
                          "moment": c.get("ai_moment") or c.get("moment") or "", "move": c.get("camera_move", ""),
                          "faces": (c.get("faces") or {}).get("count"), "audio": c.get("audio_type", ""),
@@ -3185,7 +3422,7 @@ def director_call(name: str, args: Dict[str, Any], job_id: str = "") -> Any:
             editor_req = args.get("editor") or "project"
             target_nle_eff = (data.get("target_nle") or "resolve") if editor_req == "project" else editor_req
             # Render styled FX clips (and on concise edits <= 24 cuts for EDIUS/Premiere, balance color across all clips!)
-            render_all_color = bool(color_balance != "none" and len(entries) <= 24 and target_nle_eff in ("edius", "premiere", "both"))
+            render_all_color = bool(color_balance != "none" and len(entries) <= 24 and target_nle_eff in ("edius", "premiere", "fcp", "both"))
             if has_any_fx or render_all_color:
                 fx_dir = os.path.join(code_work_dir(), "fx_clips")
                 fx_rendered = cinematic_fx.render_timeline_fx_batch(
@@ -3241,7 +3478,7 @@ def director_call(name: str, args: Dict[str, Any], job_id: str = "") -> Any:
         res: Dict[str, Any] = {}
         if target != "none":
             res = _export_plans(job_id or _new_job(), {key: plan}, target, plan.get("audio", ""), markers=markers,
-                                project_name=data.get("project_name") or "AI_Project")
+                                project_name=data.get("project_name") or "AI_Project", look=data.get("ref_lut_path") or "")
             lut_to_apply = data.get("ref_lut_path") or plan.get("color_lut_path")
             if lut_to_apply and target in ("resolve", "both") and resolve_adapter.is_connected():
                 resolve_adapter.apply_lut_to_timeline(lut_to_apply)
@@ -3255,10 +3492,8 @@ def director_call(name: str, args: Dict[str, Any], job_id: str = "") -> Any:
 
     if name == "director_auto_edit":
         _, data = _dir_project()
-        from packages.ai_engine.story_planner import story_planner
         fmt = str(args.get("format") or "teaser")
-        defaults = {"teaser": 60.0, "highlight": 240.0, "reel": 30.0, "same_day": 150.0}
-        seconds = float(args.get("seconds") or defaults.get(fmt, 60.0))
+        seconds = float(args.get("seconds") or FILM_SECONDS.get(fmt, 60.0))
         instructions = str(args.get("instructions") or "")
         music = _dir_music(data)
         beat_times = (music or {}).get("beat_times")
@@ -3268,17 +3503,8 @@ def director_call(name: str, args: Dict[str, Any], job_id: str = "") -> Any:
                                                      "mood": a.get("mood"), "cut": [a.get("cut_min", 1.2), a.get("cut_max", 2.4)]}
                                                     for a in args["acts"]]}
         analyzed = data.get("analyzed", [])
-        common = dict(beat_times=beat_times, instructions=instructions, music_info=music)
-        if fmt == "highlight":
-            plan = story_planner.plan_highlight(analyzed, target_duration=seconds, story_mode="wedding", edit_plan=acts, **common)
-        elif fmt == "reel":
-            plan = story_planner.plan_reel(analyzed, target_duration=seconds, edit_plan=acts, **common)
-        elif fmt == "same_day":
-            plan = story_planner.plan_same_day_edit(analyzed, target_duration=seconds, edit_plan=acts, **common)
-        else:
-            plan = story_planner.plan_teaser(analyzed, target_duration=seconds, story_mode="wedding", edit_plan=acts, **common)
-        if data.get("audio") and os.path.isfile(data["audio"]):
-            plan["audio"] = data["audio"]
+        plan = plan_with_song(fmt if fmt in FILM_SECONDS else "teaser", analyzed, data.get("audio") or "", music, seconds,
+                              beat_times=beat_times, instructions=instructions, edit_plan=acts)
         key = re.sub(r"[^A-Za-z0-9_\-]", "_", str(args.get("key") or fmt))[:40]
         plan["edited_by"] = "Smart AI Director (Story Director draft)"
         data.setdefault("plans", {})[key] = plan
@@ -3288,11 +3514,13 @@ def director_call(name: str, args: Dict[str, Any], job_id: str = "") -> Any:
         res: Dict[str, Any] = {}
         if target != "none":
             res = _export_plans(job_id or _new_job(), {key: plan}, target, plan.get("audio", ""),
-                                markers={key: plan.get("markers") or []}, project_name=data.get("project_name") or "AI_Project")
+                                markers={key: plan.get("markers") or []}, project_name=data.get("project_name") or "AI_Project",
+                                look=data.get("ref_lut_path") or "")
         index_of = {os.path.normpath(c.get("file_path", "")): i for i, c in enumerate(analyzed)}
         _log(job_id, f"✂️ Story Director draft '{plan['sequence_name']}': {plan['clip_count']} shots, {plan['total_duration']}s", "info") if job_id else None
         return {"key": key, "built": plan["sequence_name"], "duration": plan["total_duration"], "editor": target,
                 "plan_file": saved, "acts": [(a["name"], a["seconds"]) for a in (plan.get("edit_plan") or {}).get("acts", [])],
+                "music": plan.get("audio"), "edit_check": plan.get("edit_check"),
                 "music_out": plan.get("music_out"), "vows_used": len(plan.get("captions") or []),
                 "cuts": [{"clip": index_of.get(os.path.normpath(e["file_path"] or "")), "at": e["timeline_start"],
                           "len": e["duration"], "speed": e["speed_percent"], "why": e.get("why", "")} for e in plan["clips"]],
@@ -3311,7 +3539,7 @@ def director_call(name: str, args: Dict[str, Any], job_id: str = "") -> Any:
         path, data = _dir_project()
         analyzed = data.get("analyzed", [])
         if (args.get("action") or "list") == "find":
-            n = find_vow_lines(job_id or _new_job(), analyzed, bool(license_manager.get_status().get("has_credits")))
+            n = find_vow_lines(job_id or _new_job(), analyzed, bool(cloud_ai_client.get_status().get("available")))
             _save_project_inplace(path, data)
             if not n:
                 return {"chosen": 0, "note": "No clear spoken lines were found (or transcription is unavailable)."}
@@ -3742,6 +3970,7 @@ class AppRequestHandler(SimpleHTTPRequestHandler):
                 "resolve": resolve_adapter.get_status(),
                 "premiere": premiere_adapter.get_status(),
                 "edius": edius_adapter.get_status(),
+                "fcp": fcp_adapter.get_status(),
                 "hyperframes": hyperframes_service.is_available(),
                 "claude": ConnectAllEngine(root_dir).check_status()
             })
@@ -3783,6 +4012,15 @@ class AppRequestHandler(SimpleHTTPRequestHandler):
 
         if self.path == "/api/update/status":
             self._json(updater.status())
+            return
+
+        if self.path.split("?")[0] == "/api/own-ai":
+            self._json({**own_ai.status(fresh="fresh=1" in self.path), "route": cloud_ai_client.route()})
+            return
+
+        if self.path.startswith("/api/own-ai/models"):
+            pid = self.path.rsplit("=", 1)[-1]
+            self._json({"models": own_ai.models(pid) if pid in own_ai.PROVIDERS else []})
             return
 
         if self.path == "/api/cloud-ai/status":
@@ -3837,6 +4075,9 @@ class AppRequestHandler(SimpleHTTPRequestHandler):
         elif self.path == "/api/premiere/organize-bins":
             self._json(premiere_adapter.organize_bins_automatically())
 
+        elif self.path == "/api/fcp/send":
+            self._json(send_to_fcp())
+
         elif self.path == "/api/edius/status":
             self._json(edius_adapter.get_status())
 
@@ -3865,7 +4106,7 @@ class AppRequestHandler(SimpleHTTPRequestHandler):
                     r = edius_adapter.export_plan_to_edius_xml(
                         plan=pv,
                         output_xml_path=xout,
-                        audio_file_path=pdata.get("audio"),
+                        audio_file_path=pv.get("audio") or pdata.get("audio"),
                         sequence_name=sname,
                         aspect_ratio=pv.get("aspect_ratio", "16:9"),
                         broll_clips=pv.get("broll_clips")
@@ -3986,13 +4227,33 @@ class AppRequestHandler(SimpleHTTPRequestHandler):
 
         elif self.path == "/api/assistant/send":
             text = (data.get("text") or "").strip()
-            if not license_manager.get_status().get("has_credits"):
-                # Free and AI Editing plans are offline-only: no Smart AI requests at all
-                self._json({"success": False, "error": "The AI Assistant is part of Smart AI Editing. See Pricing to add a Smart AI pack."}, 403)
+            if not cloud_ai_client.get_status().get("available"):
+                self._json({"success": False, "needs_ai": True, "error": "Connect your AI first (Settings → Your AI)."}, 403)
             elif not text:
                 self._json({"success": False, "error": "Type a message first."}, 400)
             else:
                 self._json({"success": True, "job_id": start_job(assistant_job, text[:4000])})
+
+        elif self.path.startswith("/api/own-ai/"):
+            action = self.path.rsplit("/", 1)[-1]
+            try:
+                if action == "setup":
+                    out = own_ai.open_setup(str(data.get("provider") or ""))
+                elif action == "connect":
+                    out = own_ai.connect(str(data.get("provider") or ""), str(data.get("key") or ""))
+                elif action == "model":
+                    own_ai.set_model(str(data.get("model") or ""))
+                    out = {"success": True}
+                elif action == "disconnect":
+                    own_ai.disconnect()
+                    out = {"success": True}
+                else:
+                    raise own_ai.OwnAIError("Unknown request.")
+                if action in ("connect", "disconnect") and out.get("success"):
+                    ASSISTANT_HISTORY.clear()   # a chat belongs to the AI that wrote it
+                self._json(out)
+            except (own_ai.OwnAIError, OSError) as e:
+                self._json({"success": False, "error": str(e)}, 400)
 
         elif self.path == "/api/assistant/reset":
             with ASSISTANT_LOCK:

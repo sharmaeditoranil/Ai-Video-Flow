@@ -5,6 +5,7 @@ The license server publishes the latest version with one installer link per plat
 signed with the same Ed25519 key as licenses (see LicenseManager.update_info). This module downloads
 that installer in the background over strictly verified HTTPS, checks its SHA-256, and on "Restart &
 Update" hands it to a small helper script that waits for the app to quit, installs it, and reopens it.
+A downloaded update also installs by itself when the app is closed normally (install_on_exit).
 
 Only the standalone builds (PyInstaller .app / Windows installer) can update themselves; a source
 install keeps the old "Download" link.
@@ -159,7 +160,26 @@ class Updater:
         threading.Timer(1.5, lambda: os._exit(0)).start()
         return {"success": True}
 
-    def _spawn_windows(self) -> None:
+    def install_on_exit(self) -> bool:
+        """The app window was closed: a downloaded update installs quietly, the next start is the new version.
+        Skipped where the installer would have to ask for administrator rights."""
+        with self._lock:
+            if self._state["state"] != "ready" or not os.path.exists(self._path) or not can_auto_install():
+                return False
+            if platform.system() == "Windows" and not os.access(os.path.dirname(sys.executable), os.W_OK):
+                return False
+            self._state["state"] = "installing"
+        try:
+            if platform.system() == "Windows":
+                self._spawn_windows(reopen=False)
+            else:
+                self._spawn_mac(reopen=False)
+            return True
+        except Exception as e:
+            logger.warning("Update on exit failed: %s", e)
+            return False
+
+    def _spawn_windows(self, reopen: bool = True) -> None:
         app_dir = os.path.dirname(sys.executable)
         exe = os.path.join(app_dir, os.path.basename(sys.executable))
         # Program Files needs the installer's elevated (all users) mode; a per-user install does not
@@ -168,16 +188,17 @@ class Updater:
         with open(script, "w", encoding="utf-8") as f:
             f.write(
                 "@echo off\r\n"
+                "chcp 65001 >nul\r\n"   # user folders with Hindi or accented names
                 ":wait\r\n"
                 f'tasklist /FI "PID eq {os.getpid()}" 2>nul | find "{os.getpid()}" >nul && (ping -n 2 127.0.0.1 >nul & goto wait)\r\n'
                 f'"{self._path}" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS{all_users} /DIR="{app_dir}"\r\n'
-                f'start "" "{exe}"\r\n'
+                + (f'start "" "{exe}"\r\n' if reopen else "")
             )
         flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
         subprocess.Popen(["cmd.exe", "/c", script], creationflags=flags, close_fds=True,
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-    def _spawn_mac(self) -> None:
+    def _spawn_mac(self, reopen: bool = True) -> None:
         bundle = _mac_app_bundle()
         log = os.path.join(os.path.expanduser("~/.ai-video-flow"), "update.log")
         script = os.path.join(tempfile.gettempdir(), "avf_update.sh")
@@ -191,7 +212,7 @@ PID={os.getpid()}; DMG={q(self._path)}; APP={q(bundle)}
 while kill -0 "$PID" 2>/dev/null; do sleep 0.5; done
 MNT="$(mktemp -d /tmp/avf_update.XXXXXX)"
 if ! hdiutil attach -nobrowse -readonly -noautoopen -mountpoint "$MNT" "$DMG"; then
-    open "$DMG"; exit 1
+    {'open "$DMG"; ' if reopen else ''}exit 1
 fi
 NEW="$MNT/AI Video Flow.app"
 if [ -d "$NEW" ] && rm -rf "$APP.new" && ditto "$NEW" "$APP.new"; then
@@ -199,11 +220,11 @@ if [ -d "$NEW" ] && rm -rf "$APP.new" && ditto "$NEW" "$APP.new"; then
     mv "$APP" "$APP.old" && mv "$APP.new" "$APP" && rm -rf "$APP.old" || {{ [ -d "$APP" ] || mv "$APP.old" "$APP"; }}
     xattr -dr com.apple.quarantine "$APP" 2>/dev/null
     hdiutil detach "$MNT" -quiet
-    open "$APP"
+    {'open "$APP"' if reopen else 'true'}
 else
     rm -rf "$APP.new"
     hdiutil detach "$MNT" -quiet
-    open "$DMG"
+    {'open "$DMG"' if reopen else 'true'}
 fi
 """)
         os.chmod(script, 0o700)

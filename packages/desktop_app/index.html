@@ -5,618 +5,361 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>AI Video Flow</title>
   <link rel="icon" type="image/png" href="logo.png">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
+  <!-- One line icons, used with <use> -->
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <defs>
+      <symbol id="i-edit" viewBox="0 0 24 24"><path d="M4 5h16v14H4zM4 9.5h16M8 5v4.5M12 5v4.5M16 5v4.5M10.5 12.5l4 2.25-4 2.25z"/></symbol>
+      <symbol id="i-chat" viewBox="0 0 24 24"><path d="M4 5.5h16v11H10l-4.5 3.5v-3.5H4z"/></symbol>
+      <symbol id="i-plan" viewBox="0 0 24 24"><path d="M3.5 6.5h17v11h-17zM3.5 10.5h17M7 14.5h4"/></symbol>
+      <symbol id="i-gear" viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></symbol>
+      <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3.5 6h6l2 2.5h9V18h-17z"/></symbol>
+      <symbol id="i-song" viewBox="0 0 24 24"><path d="M9 17.5V6l10-2v11.5"/><circle cx="6.5" cy="17.5" r="2.5"/><circle cx="16.5" cy="15.5" r="2.5"/></symbol>
+      <symbol id="i-ref" viewBox="0 0 24 24"><path d="M3.5 5.5h17v13h-17zM10 9.5l5 2.5-5 2.5z"/></symbol>
+      <symbol id="i-clip" viewBox="0 0 24 24"><path d="M19 11.5l-7 7a4.5 4.5 0 0 1-6.5-6.5l7.5-7.5a3 3 0 0 1 4.3 4.3L10 16.2a1.5 1.5 0 0 1-2.2-2.2l6.2-6.2"/></symbol>
+      <symbol id="i-film" viewBox="0 0 24 24"><path d="M5 3.5h14v17H5zM5 8h3M5 12h3M5 16h3M16 8h3M16 12h3M16 16h3M8 3.5v17M16 3.5v17"/></symbol>
+      <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+    </defs>
+  </svg>
+
   <div class="app">
-    <!-- Sidebar -->
     <aside class="sidebar">
       <div class="brand">
         <img class="brand-logo" src="logo.png" alt="">
-        <div>
+        <div class="brand-text">
           <div class="brand-name">AI Video Flow</div>
-          <div class="brand-sub">v1.1.27 · AI editing assistant</div>
+          <div class="brand-sub" id="app-version">v1.1.27</div>
         </div>
       </div>
 
       <nav class="nav">
-        <button class="nav-item active" data-tab="home"><span class="nav-ico">⌂</span>Home</button>
-        <button class="nav-item" data-tab="studio"><span class="nav-ico">✦</span>AI Studio</button>
-        <button class="nav-item" data-tab="assistant"><span class="nav-ico">◎</span>AI Assistant</button>
-        <button class="nav-item" data-tab="tools"><span class="nav-ico">⚒</span>Tools</button>
-        <button class="nav-item" data-tab="profile"><span class="nav-ico">☺</span>My Profile</button>
-        <button class="nav-item" data-tab="pricing"><span class="nav-ico">₹</span>Pricing</button>
-        <button class="nav-item" data-tab="settings"><span class="nav-ico">⚙</span>Settings</button>
+        <button class="nav-item active" data-tab="studio"><svg class="ico"><use href="#i-edit"/></svg><span>Edit</span></button>
+        <button class="nav-item" data-tab="assistant"><svg class="ico"><use href="#i-chat"/></svg><span>AI Chat</span></button>
+        <button class="nav-item" data-tab="plan"><svg class="ico"><use href="#i-plan"/></svg><span>Plan</span></button>
+        <button class="nav-item" data-tab="settings"><svg class="ico"><use href="#i-gear"/></svg><span>Settings</span></button>
       </nav>
 
-      <button class="side-profile" data-goto="profile" title="My Profile">
-        <span class="avatar" id="chip-avatar">?</span>
-        <span class="chip-text">
-          <b id="chip-name">Guest</b>
-          <span id="plan-chip">My Profile</span>
-          <small id="chip-credits"></small>
-        </span>
+      <button class="side-profile" data-goto="plan" title="Plan and license">
+        <span class="avatar" id="chip-avatar">A</span>
+        <span class="chip-text"><b id="chip-name">Free plan</b><small id="chip-credits"></small></span>
       </button>
     </aside>
 
-    <!-- Main -->
     <main class="main">
       <header class="topbar">
-        <div class="page-title">
-          <h1 id="page-title">Home</h1>
-          <p id="page-sub">Your editors, footage and AI in one place</p>
-        </div>
+        <h1 id="page-title">Edit</h1>
         <div class="topbar-right">
-          <div class="status-group" title="Live connection status">
-            <span class="status" id="st-resolve"><i class="dot"></i><span>DaVinci</span></span>
-            <span class="status" id="st-premiere"><i class="dot"></i><span>Premiere</span></span>
-            <span class="status" id="st-edius"><i class="dot"></i><span>EDIUS</span></span>
-            <span class="status" id="st-claude"><i class="dot"></i><span>Claude Desktop</span></span>
+          <div class="status-group">
+            <span class="status" id="st-resolve"><i class="dot"></i>DaVinci</span>
+            <span class="status" id="st-premiere"><i class="dot"></i>Premiere</span>
+            <span class="status" id="st-edius"><i class="dot"></i>EDIUS</span>
+            <span class="status" id="st-fcp" hidden><i class="dot"></i>Final Cut</span>
           </div>
+          <button class="ai-pill" id="ai-pill" type="button"><i class="dot"></i><span id="ai-pill-text">Connect your AI</span></button>
         </div>
       </header>
+
       <div class="update-bar" id="update-bar" hidden>
-        <span><b>New version available</b> <span id="update-text"></span></span>
-        <button class="btn btn-gold btn-sm" id="update-get">Download</button>
-        <button class="update-close" id="update-close" aria-label="Hide">×</button>
+        <span><b>New version</b> <span id="update-text"></span></span>
+        <button class="btn btn-primary btn-sm" id="update-get">Download</button>
+        <button class="icon-btn" id="update-close" aria-label="Hide"><svg class="ico"><use href="#i-x"/></svg></button>
       </div>
 
       <div class="content">
-        <!-- HOME -->
-        <section class="pane active" id="pane-home">
-          <div class="welcome card">
-            <div>
-              <h2>From raw wedding footage to ready timelines</h2>
-              <p class="muted">AI Video Flow trims shaky starts and soft focus, syncs cuts to your music and builds Teaser, Highlight and Full Film timelines in DaVinci Resolve, Premiere Pro or EDIUS.</p>
-            </div>
-            <ol class="steps">
-              <li><b>My Profile</b> → activate your license for the AI features</li>
-              <li><b>AI Studio</b> → choose the footage folder and song</li>
-              <li><b>Review</b> the timelines in your editor and finish the grade</li>
-            </ol>
-            <div class="row-actions">
-              <button class="btn btn-primary" data-goto="studio">Open AI Studio</button>
-              <button class="btn" data-goto="assistant">Ask the AI Assistant</button>
-            </div>
-          </div>
-
-          <a class="qa-ad ad-banner" href="https://quickartphotography.in/master-class/">
-            <img class="ad-photo" src="ads/anil-sharma.webp" alt="Anil Sharma, Quick Art Photography Academy">
-            <div class="ad-body">
-              <div class="ad-brand"><img src="ads/qa-logo.webp" alt=""><span>Quick Art Photography Academy</span></div>
-              <h2>AI Advanced Video Editing Course</h2>
-              <p>Wedding films, reels and AI editing in DaVinci Resolve, Premiere Pro &amp; EDIUS — learn from Anil Sharma in Hindi.</p>
-              <div class="ad-meta">14 weeks · Siwan campus · EMI from ₹2,500/month</div>
-            </div>
-            <span class="btn btn-gold ad-join">Join the course →</span>
-          </a>
-
-          <div class="cards-4">
-            <div class="card stat-card">
-              <div class="stat-head"><span>DaVinci Resolve</span><span class="badge" id="home-resolve-badge">Checking</span></div>
-              <div class="kv"><span>Project</span><b id="home-resolve-project">—</b></div>
-              <div class="kv"><span>Timelines</span><b id="home-resolve-timelines">—</b></div>
-            </div>
-            <div class="card stat-card">
-              <div class="stat-head"><span>Adobe Premiere Pro</span><span class="badge" id="home-premiere-badge">Checking</span></div>
-              <div class="kv"><span>Version</span><b id="home-premiere-version">—</b></div>
-              <div class="kv"><span>Timelines</span><b>FCP XML export</b></div>
-            </div>
-            <div class="card stat-card">
-              <div class="stat-head"><span>Grass Valley EDIUS</span><span class="badge" id="home-edius-badge">Checking</span></div>
-              <div class="kv"><span>Version</span><b id="home-edius-version">—</b></div>
-              <div class="kv"><span>Timelines</span><b>FCP XML · 25 fps</b></div>
-            </div>
-            <div class="card stat-card">
-              <div class="stat-head"><span>Claude Desktop</span><span class="badge" id="home-claude-badge">Checking</span></div>
-              <div class="kv"><span>Editing tools</span><b id="home-tool-count">—</b></div>
-              <div class="kv"><span>Languages</span><b>Hindi · Hinglish · English</b></div>
-            </div>
-          </div>
-        </section>
-
-        <!-- AI STUDIO -->
-        <section class="pane" id="pane-studio">
+        <!-- EDIT -->
+        <section class="pane active" id="pane-studio">
           <div class="studio">
-            <!-- LEFT COLUMN: The Complete Creation Flow (Steps 1 to 4 + Action & Progress) -->
-            <div class="card form-card">
-              <!-- STEP 1: Workflow Selection -->
-              <div class="step">
-                <div class="step-title"><span class="step-n">1</span>Workflow</div>
+            <div class="flow">
+              <div class="block">
+                <h2>What are you making?</h2>
                 <div class="modes" id="modes">
-                  <button class="mode active" data-mode="wedding">
-                    <span class="mode-icon">💒</span>
-                    <div class="mode-text"><b>Wedding Film</b><span>Teaser · Highlight · Full film</span></div>
-                  </button>
-                  <button class="mode" data-mode="reels">
-                    <span class="mode-icon">📱</span>
-                    <div class="mode-text"><b>Reels &amp; Shorts</b><span>9:16 vertical, fast cuts</span></div>
-                  </button>
-                  <button class="mode" data-mode="youtube">
-                    <span class="mode-icon">🎥</span>
-                    <div class="mode-text"><b>YouTube</b><span>Main edit + Shorts</span></div>
-                  </button>
-                  <button class="mode" data-mode="music_video">
-                    <span class="mode-icon">🎵</span>
-                    <div class="mode-text"><b>Music Video</b><span>Beat-synced montage</span></div>
-                  </button>
-                  <button class="mode" data-mode="podcast">
-                    <span class="mode-icon">🎙️</span>
-                    <div class="mode-text"><b>Podcast · long</b><span>Cut silences + 9:16 shorts</span></div>
-                  </button>
-                  <button class="mode" data-mode="tutorial">
-                    <span class="mode-icon">🎓</span>
-                    <div class="mode-text"><b>Tutorial / Class</b><span>Cut dead air + chapters</span></div>
-                  </button>
-                  <button class="mode mode-full" data-mode="custom">
-                    <span class="mode-icon">✨</span>
-                    <div class="mode-text">
-                      <div class="mode-title-row">
-                        <b>Custom Motion Graphics</b>
-                        <span class="pill-gold">AI Voice Sync</span>
-                      </div>
-                      <span>Photo / PSD layers animated directly to voiceover sentence pauses &amp; beat rhythm</span>
-                    </div>
-                  </button>
+                  <button class="mode active" data-mode="wedding">Wedding film</button>
+                  <button class="mode" data-mode="reels">Reels</button>
+                  <button class="mode" data-mode="youtube">YouTube</button>
+                  <button class="mode" data-mode="music_video">Music video</button>
+                  <button class="mode" data-mode="podcast">Podcast</button>
+                  <button class="mode" data-mode="tutorial">Class / tutorial</button>
+                  <button class="mode" data-mode="custom">Photo ad</button>
                 </div>
+                <p class="hint" id="mode-hint"></p>
               </div>
 
-              <!-- STEP 2: Footage & Media Input -->
-              <div class="step">
-                <div class="step-title"><span class="step-n">2</span><span id="step2-title">Footage &amp; music</span></div>
-                <label class="lbl" for="in-folder" id="lbl-folder">Raw footage folder</label>
-                <div class="input-row">
-                  <input id="in-folder" type="text" placeholder="/Volumes/Drive/Wedding_Rohit_Priya" spellcheck="false">
-                  <button class="btn btn-secondary" id="btn-browse-folder" title="Browse Folder">📁 Browse</button>
-                  <button class="btn btn-primary-action" id="btn-load-folder" title="Load Media Files">⚡ Load</button>
-                  <button class="btn btn-danger-action" id="btn-clear-folder" title="Remove loaded folder">✕</button>
+              <div class="block">
+                <h2 id="lbl-folder">Footage</h2>
+                <div class="pick pick-main">
+                  <svg class="ico"><use href="#i-folder"/></svg>
+                  <input id="in-folder" type="text" placeholder="Choose the folder with your clips" spellcheck="false" aria-label="Footage folder">
+                  <button class="icon-btn" id="btn-clear-folder" title="Remove"><svg class="ico"><use href="#i-x"/></svg></button>
+                  <button class="btn btn-primary" id="btn-browse-folder">Choose folder</button>
                 </div>
-                <div class="hint" id="folder-info">Choose the folder with your raw video clips, PSD layers, or PNG/images (subfolders included).</div>
-
-                <div class="short-only input-group" style="margin-top:14px;">
-                  <label class="lbl" for="in-audio">Song for beat sync <span class="opt">optional</span></label>
-                  <div class="input-row">
-                    <input id="in-audio" type="text" placeholder="/Music/wedding_song.mp3" spellcheck="false">
-                    <button class="btn btn-secondary" id="btn-browse-audio">🎵 Browse</button>
-                    <button class="btn btn-danger-action" id="btn-clear-audio" title="Remove song">✕</button>
+                <div class="hint" id="folder-info"></div>
+                <div class="pick-pair short-only">
+                  <div class="pick">
+                    <svg class="ico"><use href="#i-song"/></svg>
+                    <input id="in-audio" type="text" placeholder="Song (optional)" spellcheck="false" aria-label="Song">
+                    <button class="icon-btn" id="btn-clear-audio" title="Remove"><svg class="ico"><use href="#i-x"/></svg></button>
+                    <button class="btn btn-sm" id="btn-browse-audio">Choose</button>
                   </div>
-                </div>
-
-                <div class="input-group" style="margin-top:14px;">
-                  <label class="lbl" for="in-ref">Reference video or YouTube link for colour &amp; pacing <span class="opt">optional</span></label>
-                  <div class="input-row">
-                    <input id="in-ref" type="text" placeholder="Video file path ya YouTube / Instagram Reel link (https://...)" spellcheck="false">
-                    <button class="btn btn-secondary" id="btn-browse-ref">🎬 Browse</button>
-                    <button class="btn btn-danger-action" id="btn-clear-ref" title="Remove reference video">✕</button>
-                  </div>
-                  <div class="hint">A matching 3D LUT (.cube) is created in the output folder.</div>
-                </div>
-
-                <div class="long-only" hidden style="margin-top:14px;">
-                  <label class="lbl">Silence cutting</label>
-                  <div class="segmented" id="cut-level">
-                    <button data-cut="normal" class="active">Normal — keeps natural pauses</button>
-                    <button data-cut="tight">Tight — removes every hesitation</button>
+                  <div class="pick">
+                    <svg class="ico"><use href="#i-ref"/></svg>
+                    <input id="in-ref" type="text" placeholder="Style video or link (optional)" spellcheck="false" aria-label="Reference video or link">
+                    <button class="icon-btn" id="btn-clear-ref" title="Remove"><svg class="ico"><use href="#i-x"/></svg></button>
+                    <button class="btn btn-sm" id="btn-browse-ref">Choose</button>
                   </div>
                 </div>
               </div>
 
-              <!-- STEP 3: Timelines & Export Target -->
-              <div class="step">
-                <div class="step-title"><span class="step-n">3</span>Timelines &amp; Output</div>
-                <label class="lbl" style="margin-top:0;">Output Timelines</label>
-                <div class="checks" id="outputs"></div>
-                <label class="same-day-row" id="same-day-row">
-                  <input type="checkbox" id="chk-same-day">
-                  <span><b>⚡ Same-Day mode</b> — reception ke liye jaldi: quick analysis, Smart AI review skip, aur saath me <b>05 Same-Day Edit (2-3 min)</b> timeline</span>
-                </label>
-                <div class="hint" id="mode-hint"></div>
-
-                <label class="lbl" style="margin-top:14px;">Edit kahan chahiye?</label>
-                <div class="segmented" id="deliver">
-                  <button data-deliver="editor" class="active">Editing software</button>
-                  <button data-deliver="video">Final video (MP4)</button>
-                  <button data-deliver="both">Dono</button>
-                </div>
-                <div class="hint" id="deliver-hint"></div>
-
-                <label class="lbl" style="margin-top:14px;" id="nle-label">Editing software</label>
-                <div class="nle-picker" id="nle">
-                  <button data-nle="resolve" class="active" title="DaVinci Resolve">
-                    <img src="nle/resolve.png" alt=""><span>DaVinci Resolve</span>
-                  </button>
-                  <button data-nle="premiere" title="Adobe Premiere Pro">
-                    <img src="nle/premiere.png" alt=""><span>Premiere Pro</span>
-                  </button>
-                  <button data-nle="edius" title="Grass Valley EDIUS">
-                    <img src="nle/edius.png" alt=""><span>EDIUS</span>
-                  </button>
-                  <button data-nle="both" title="All editors">
-                    <span class="nle-stack"><img src="nle/resolve.png" alt=""><img src="nle/premiere.png" alt=""><img src="nle/edius.png" alt=""></span><span>All Editors</span>
-                  </button>
+              <div class="block">
+                <h2>Where should it open?</h2>
+                <div class="dests" id="dests">
+                  <button data-dest="resolve"><img src="nle/resolve.png" alt=""><span>DaVinci Resolve</span></button>
+                  <button data-dest="premiere"><img src="nle/premiere.png" alt=""><span>Premiere Pro</span></button>
+                  <button data-dest="edius" id="dest-edius"><img src="nle/edius.png" alt=""><span>EDIUS</span></button>
+                  <button data-dest="fcp" id="dest-fcp" hidden><img src="nle/fcp.png" alt=""><span>Final Cut Pro</span></button>
+                  <button data-dest="video"><svg class="ico"><use href="#i-film"/></svg><span>Finished video</span></button>
                 </div>
               </div>
 
-              <!-- STEP 4: Smart AI Prompt & Editing Director -->
-              <div class="step premium-step" id="smart-ai-prompt-step">
-                <div class="step-title">
-                  <span class="step-n">4</span>
-                  <span>Smart AI Prompt &amp; Editing Director</span>
-                  <span class="pill-gold step-pill">AI Powered</span>
+              <div class="block" id="ai-block">
+                <div class="block-head">
+                  <h2>How should it feel? <span class="opt">optional</span></h2>
+                  <label class="switch" id="ai-switch" hidden>
+                    <span id="ai-switch-text">Smart AI</span>
+                    <input type="checkbox" id="chk-ai-review"><span class="switch-ui"></span>
+                  </label>
                 </div>
+                <textarea id="in-notes" rows="3" placeholder="Hindi, Hinglish ya English me likhiye. Jaise: Bride entry aur varmala ko sabse pehle rakho, warm royal look, gaane ke drop par slow motion"></textarea>
+                <div class="ai-offer" id="ai-offer" hidden>
+                  <span>The built-in AI will make this edit. Connect your Claude, ChatGPT or Antigravity and Smart AI watches the footage and edits like a senior editor.</span>
+                  <button class="btn btn-sm" type="button" data-open-ai>Connect your AI</button>
+                </div>
+                <div class="pack-audio" id="ai-audio" hidden>
+                  <label class="check"><input type="checkbox" id="chk-ai-music"><span>AI background music, when no song is chosen</span></label>
+                  <label class="check"><input type="checkbox" id="chk-ai-voice"><span>AI voiceover</span></label>
+                  <textarea id="in-voice" rows="2" placeholder="Voiceover text. Leave it empty and Smart AI writes it." hidden></textarea>
+                </div>
+              </div>
 
-                <label class="switch" for="chk-ai-review">
-                  <input type="checkbox" id="chk-ai-review">
-                  <span class="switch-ui"></span>
-                  <span>
-                    <b>Smart AI Shot Review &amp; Director</b> <span class="pill-gold">Premium</span><br>
-                    <span class="muted" id="ai-review-note">Smart AI looks at every candidate shot, understands your custom prompt in Hindi/Hinglish/English, and crafts the edit. Uses 1 wedding credit.</span>
-                  </span>
-                </label>
-
-                <div id="smart-ai-locked-banner" class="smart-ai-locked-banner" hidden>
-                  <div class="locked-banner-content">
-                    <span class="crown-icon-sm">👑</span>
-                    <div class="locked-banner-text">
-                      <b>Smart AI Cloud Director is a Premium Feature</b>
-                      <span>Requires an active Smart AI Pack for Claude AI visual analysis &amp; PSD/reference ads. Free Local AI is active for your daily timeline cuts.</span>
+              <details class="block more" id="more">
+                <summary><span>More options</span><span class="more-sum" id="more-sum"></span></summary>
+                <div class="more-body">
+                  <div>
+                    <h3>Timelines to make</h3>
+                    <div class="checks" id="outputs"></div>
+                  </div>
+                  <div class="checks">
+                    <label class="check" id="same-day-row"><input type="checkbox" id="chk-same-day"><span><b>Same-day mode</b> for the reception: quick analysis, plus a 2 to 3 minute same-day edit</span></label>
+                    <label class="check" id="row-also-video"><input type="checkbox" id="chk-also-video"><span>Also make a finished MP4</span></label>
+                    <label class="check" id="row-all-editors"><input type="checkbox" id="chk-all-editors"><span>Make timelines for all editing programs</span></label>
+                  </div>
+                  <div class="long-only" hidden>
+                    <h3>Silence cutting</h3>
+                    <div class="segmented" id="cut-level">
+                      <button data-cut="normal" class="active">Normal</button>
+                      <button data-cut="tight">Tight</button>
                     </div>
                   </div>
-                  <button type="button" class="btn-pill-gold" id="btn-inline-upgrade">⚡ Upgrade / Plans</button>
                 </div>
+              </details>
 
-                <label class="lbl" for="in-notes" style="display:flex;justify-content:space-between;align-items:center;margin-top:12px;">
-                  <span>Custom Editing Prompt / प्रॉम्प्ट</span>
-                  <span class="opt">Hindi · Hinglish · English</span>
-                </label>
-                <textarea id="in-notes" rows="3" placeholder="Apne hisab se prompt likhiye — e.g. 'Royal warm cinematic look chahiye, Bride entry and varmala ko hero hook me rakho, teaser 30s snappy beat-cut karo'"></textarea>
-
-                <div class="prompt-chips" id="prompt-chips">
-                  <button type="button" class="chip prompt-chip" data-prompt="Cinematic Royal Wedding: Royal Warm look, slow-motion hook, bride entry and varmala ko hero focus me rakho">🎬 Cinematic Royal Wedding</button>
-                  <button type="button" class="chip prompt-chip" data-prompt="High Energy Bollywood Beat Edit: Fast snappy cuts under 30s, dynamic baraat &amp; dance, cuts on beat drops">⚡ Fast Bollywood Beat Cut (30s)</button>
-                  <button type="button" class="chip prompt-chip" data-prompt="Bride &amp; Groom Romantic Story: First look, emotional glances, varmala climax, romantic acoustic feel">👰 Romantic Couple Story</button>
-                  <button type="button" class="chip prompt-chip" data-prompt="Traditional Cultural Film: Preserve all rituals strictly in order (Haldi, Pheras, Bidaai), family focus">🕊️ Traditional Rituals</button>
-                  <button type="button" class="chip prompt-chip" data-prompt="Modern 9:16 Viral Reel: 30s fast pacing, eye-catching visual hook, vertical reel">📱 9:16 Instagram Reel</button>
-                </div>
-
-                <div class="ai-audio" id="ai-audio">
-                  <label class="switch">
-                    <input type="checkbox" id="chk-ai-music">
-                    <span class="switch-ui"></span>
-                    <span><b>AI background music</b><br>
-                      <span class="muted">Smart AI composes an instrumental that fits your footage and cuts the edit on its beats. Used only when no song is selected.</span></span>
-                  </label>
-                  <label class="switch">
-                    <input type="checkbox" id="chk-ai-voice">
-                    <span class="switch-ui"></span>
-                    <span><b>AI voiceover</b><br>
-                      <span class="muted">A spoken intro on its own audio track. Leave the box empty and Smart AI writes it.</span></span>
-                  </label>
-                  <textarea id="in-voice" rows="2" placeholder="Voiceover text (optional) — e.g. 'Do dil, do parivaar, ek nayi shuruaat…'" hidden></textarea>
-                </div>
-              </div>
-
-              <!-- BUILD ACTION & ANIMATED PROGRESS BOX -->
-              <div class="build-action-wrap">
-                <button class="btn btn-primary btn-lg btn-block btn-build" id="btn-run">
-                  <span class="btn-icon">⚡</span>
-                  <span class="btn-text">Build timelines</span>
-                </button>
+              <div class="run-row">
+                <button class="btn btn-primary btn-lg" id="btn-run">Make my edit</button>
                 <div class="quota" id="quota" hidden></div>
-
-                <!-- BEAUTIFULLY DESIGNED GLOWING PROGRESS BOX -->
-                <div class="progress-box" id="progress">
-                  <div class="prog-head">
-                    <div class="prog-status-wrap">
-                      <span class="prog-pulse-dot"></span>
-                      <span class="prog-status" id="prog-status">Initializing AI Engine…</span>
-                    </div>
-                    <span class="prog-percent-badge" id="prog-percent">0%</span>
-                  </div>
-                  <div class="progress-track">
-                    <div class="bar"></div>
-                  </div>
-                  <div class="prog-steps-pills">
-                    <span class="prog-step-item" id="pstep-scan"><i class="step-dot"></i>Scan Media</span>
-                    <span class="prog-step-item" id="pstep-audio"><i class="step-dot"></i>Beat &amp; Audio</span>
-                    <span class="prog-step-item" id="pstep-ai"><i class="step-dot"></i>AI Storyboard</span>
-                    <span class="prog-step-item" id="pstep-nle"><i class="step-dot"></i>NLE Timelines</span>
-                  </div>
-                </div>
               </div>
             </div>
 
-            <!-- RIGHT COLUMN: Operations, Activity Terminal & Re-Editor -->
-            <div class="right-col" style="display:flex;flex-direction:column;gap:18px;">
-              <!-- Course Ad Strip -->
-              <a class="qa-ad ad-strip" href="https://quickartphotography.in/master-class/">
-                <img src="ads/qa-logo.webp" alt="">
-                <span><b>AI Advanced Video Editing Course</b> — wedding films, reels &amp; AI editing in DaVinci, Premiere &amp; EDIUS with Anil Sharma.</span>
-                <span class="ad-cta">Join the course →</span>
-              </a>
-
-              <!-- RE-EDIT CARD (Appears when timelines are created or project is active) -->
-              <div class="card reedit-card" id="reedit-card" hidden>
-                <div class="card-head" id="reedit-toggle" role="button" tabindex="0" aria-expanded="false">
-                  <b>✨ Smart AI Re-Edit</b>
-                  <span class="step-sum" id="reedit-status">Active: <b id="reedit-project-name">—</b></span>
-                  <span class="step-chev">▾</span>
+            <div class="side">
+              <div class="panel" id="progress">
+                <div class="prog-head">
+                  <span class="prog-status" id="prog-status">Ready</span>
+                  <span class="prog-percent" id="prog-percent"></span>
                 </div>
-
-                <div class="reedit-body">
-                  <p class="hint" style="margin:0 0 12px;font-size:12.5px;">Likhiye kya badalna hai — Smart AI timeline ko DaVinci Resolve, Premiere ya EDIUS me dobara bana dega.</p>
-                  <div class="reedit-grid-row" style="display:flex;gap:10px;margin-bottom:10px;align-items:center;">
-                    <label class="lbl" style="margin:0;white-space:nowrap;font-size:12px;">Target Timeline:</label>
-                    <select id="reedit-timeline-select" class="reedit-select" style="flex:1;">
-                      <option value="all">All Timelines (Teaser + Highlight + Full Film)</option>
-                      <option value="teaser" selected>Wedding Teaser (01_Wedding_Teaser)</option>
-                      <option value="highlight">Cinematic Highlight (02_Cinematic_Highlight)</option>
-                      <option value="full_film">Full Film (03_Full_Wedding_Film)</option>
-                    </select>
-                  </div>
-
-                  <label class="lbl" for="in-reedit-prompt" style="display:flex;justify-content:space-between;align-items:center;">
-                    <span>Re-Edit Prompt / प्रॉम्प्ट</span>
-                    <span class="opt">Hindi · Hinglish · English</span>
-                  </label>
-                  <textarea id="in-reedit-prompt" rows="2" placeholder="Jaise: 'Teaser ko 30s me tighter cut karo, Bride entry ko pehle lao, Royal Warm color grade lagao aur music auto-duck karo'"></textarea>
-
-                  <label class="lbl" for="in-reedit-ref" style="display:flex;justify-content:space-between;align-items:center;margin-top:8px;">
-                    <span>Reference Video / YouTube Link to match</span>
-                    <span class="opt">Color &amp; Pacing Match</span>
-                  </label>
-                  <div class="input-row" style="margin-bottom:8px;">
-                    <input id="in-reedit-ref" type="text" placeholder="Local video path ya YouTube/Shorts/Instagram Reel link (https://...)" spellcheck="false">
-                    <button class="btn btn-sm btn-secondary" id="btn-browse-reedit-ref">📁 Browse</button>
-                    <button class="btn btn-sm btn-danger-action" id="btn-clear-reedit-ref" title="Clear reference">✕</button>
-                  </div>
-
-                  <div class="reedit-chips" id="reedit-chips">
-                    <button type="button" class="chip reedit-chip" data-prompt="Reference reel ke cinematic color look aur cut pacing se 100% match karo">🎯 Match Reference Reel Look &amp; Pace</button>
-                    <button type="button" class="chip reedit-chip" data-prompt="Teaser ko 30s me tighter aur faster cut karo, cuts strictly beats par land ho">✂️ Fast 30s Beat Cut</button>
-                    <button type="button" class="chip reedit-chip" data-prompt="Royal Warm 5-node cinematic color grade node tree apply karo">👑 Royal Warm Color Tree</button>
-                    <button type="button" class="chip reedit-chip" data-prompt="Bride entry and varmala ko opening hero hook me rakho aur slow motion do">👰 Bride &amp; Varmala Hook</button>
-                  </div>
-
-                  <div class="reedit-actions" style="margin-top:14px;display:flex;gap:10px;">
-                    <button class="btn btn-primary btn-block btn-reedit" id="btn-run-reedit">
-                      <span class="btn-icon">⚡</span>
-                      <span class="btn-text">Apply Smart AI Re-Edit</span>
-                    </button>
-                  </div>
+                <div class="progress-track"><div class="bar"></div></div>
+                <ol class="prog-steps">
+                  <li id="pstep-scan">Read the footage</li>
+                  <li id="pstep-audio">Listen to the music and sound</li>
+                  <li id="pstep-ai">Cut the story</li>
+                  <li id="pstep-nle">Open it in your editor</li>
+                </ol>
+                <details class="log" id="log">
+                  <summary>Details</summary>
+                  <div class="console" id="console"></div>
+                </details>
+                <div class="row-actions">
+                  <button class="btn btn-sm" id="btn-send-again" title="Send the last edit to the chosen editing program again">Open again in editor</button>
+                  <button class="btn btn-sm" id="btn-open-output">Output folder</button>
                 </div>
               </div>
 
-              <!-- PEOPLE: Bride, Groom & family recognition (on this computer only, opt-in per project) -->
-              <div class="card people-card" id="people-card" hidden>
-                <div class="people-head">
-                  <b>👥 Bride, Groom &amp; Family</b>
-                  <span class="muted" id="people-status"></span>
+              <div class="panel" id="reedit-card" hidden>
+                <h2>Change something</h2>
+                <p class="hint" id="reedit-status">Last edit: <b id="reedit-project-name">—</b></p>
+                <select id="reedit-timeline-select" aria-label="Timeline"><option value="all">All timelines</option></select>
+                <textarea id="in-reedit-prompt" rows="2" placeholder="Jaise: Teaser 30 second ka karo, bride entry pehle lao"></textarea>
+                <div class="pick">
+                  <svg class="ico"><use href="#i-ref"/></svg>
+                  <input id="in-reedit-ref" type="text" placeholder="Style video (optional)" spellcheck="false" aria-label="Reference video or link">
+                  <button class="icon-btn" id="btn-clear-reedit-ref" title="Remove"><svg class="ico"><use href="#i-x"/></svg></button>
+                  <button class="btn btn-sm" id="btn-browse-reedit-ref">Choose</button>
                 </div>
-                <label class="people-consent">
-                  <input type="checkbox" id="people-consent">
-                  <span>Dulha-dulhan ke shots ko edit me pehli jagah do <span class="muted">— chehre sirf isi computer par pehchane jaate hain</span></span>
-                </label>
+                <button class="btn btn-block" id="btn-run-reedit">Change the edit</button>
+              </div>
+
+              <details class="panel" id="people-card" hidden>
+                <summary><span>Bride, groom and family</span><span class="more-sum" id="people-status"></span></summary>
+                <label class="check"><input type="checkbox" id="people-consent"><span>Dulha-dulhan ke shots ko pehli jagah do. Chehre sirf isi computer par pehchane jaate hain.</span></label>
                 <div class="people-tools" id="people-tools" hidden>
-                  <div class="people-actions">
-                    <button type="button" class="btn btn-sm btn-secondary" id="btn-people-ref-bride" data-role="bride" title="Optional: a clear photo makes the match exact">📷 Bride photo</button>
-                    <button type="button" class="btn btn-sm btn-secondary" id="btn-people-ref-groom" data-role="groom" title="Optional: a clear photo makes the match exact">📷 Groom photo</button>
-                    <button type="button" class="btn btn-sm btn-primary" id="btn-people-scan">🔍 Find people</button>
+                  <div class="row-actions">
+                    <button type="button" class="btn btn-sm" id="btn-people-ref-bride" data-role="bride" title="Optional: a clear photo makes the match exact">Bride photo</button>
+                    <button type="button" class="btn btn-sm" id="btn-people-ref-groom" data-role="groom" title="Optional: a clear photo makes the match exact">Groom photo</button>
+                    <button type="button" class="btn btn-sm btn-primary" id="btn-people-scan">Find people</button>
                   </div>
                   <span class="people-ref-thumbs" id="people-ref-thumbs"></span>
                   <div class="people-grid" id="people-grid"></div>
-                  <button type="button" class="link-btn" id="btn-people-delete">Delete face data</button>
+                  <button type="button" class="link" id="btn-people-delete">Delete face data</button>
                 </div>
-              </div>
+              </details>
 
-              <!-- Smart AI motion-graphics ad: play it and change it by writing what to change -->
-              <div class="card ad-edit" id="ad-edit" hidden>
-                <div class="ad-edit-head">
-                  <b>✨ Motion-graphics ad <span id="ad-version">v1</span></b>
+              <div class="panel" id="ad-edit" hidden>
+                <div class="block-head">
+                  <h2>Photo ad <span class="opt" id="ad-version">v1</span></h2>
                   <div class="row-actions">
-                    <button class="btn btn-sm btn-secondary" id="btn-ad-play">▶ Play</button>
-                    <button class="btn btn-sm btn-secondary" id="btn-ad-folder">Folder</button>
+                    <button class="btn btn-sm" id="btn-ad-play">Play</button>
+                    <button class="btn btn-sm" id="btn-ad-folder">Folder</button>
                   </div>
                 </div>
-                <textarea id="ad-request" rows="2" placeholder="Kya badalna hai? e.g. “Scene 2 ka headline bada aur gold karo” · “End me JOIN NOW button aur price ₹21 dikhao” · “Theme navy kar do”"></textarea>
-                <button class="btn btn-gold btn-block" id="btn-ad-apply">Apply edit</button>
+                <textarea id="ad-request" rows="2" placeholder="Kya badalna hai? Jaise: End me JOIN NOW button aur price ₹21 dikhao"></textarea>
+                <button class="btn btn-block" id="btn-ad-apply">Change the ad</button>
                 <div class="hint" id="ad-history"></div>
-              </div>
-
-              <!-- ACTIVITY TERMINAL -->
-              <div class="card log-card">
-                <div class="log-head">
-                  <div style="display:flex;align-items:center;gap:10px;">
-                    <div class="window-dots">
-                      <span class="w-dot red"></span>
-                      <span class="w-dot yellow"></span>
-                      <span class="w-dot green"></span>
-                    </div>
-                    <span style="font-weight:700;font-size:13px;letter-spacing:0.02em;">Activity Terminal</span>
-                  </div>
-                  <div class="row-actions">
-                    <button class="btn btn-sm" id="btn-send-again" title="Send the last edit plan to the selected editor again">↺ Resend</button>
-                    <button class="btn btn-sm" id="btn-clear-log" title="Clear console output">✕ Clear</button>
-                    <button class="btn btn-sm" id="btn-open-output" title="Open the output folder">📁 Folder</button>
-                  </div>
-                </div>
-                <div class="console" id="console"><div class="line muted">Ready. Load a footage folder to begin.</div></div>
               </div>
             </div>
           </div>
         </section>
 
-        <!-- AI ASSISTANT -->
+        <!-- AI CHAT -->
         <section class="pane" id="pane-assistant">
-          <div class="chat card">
+          <div class="chat">
             <div class="chat-lock" id="chat-lock" hidden>
-              <h3>AI Assistant is part of AI Smart Premium</h3>
-              <p class="muted">Activate your license to talk to Smart AI in Hindi, Hinglish or English. It can build timelines, add markers, grade, duck audio and more directly in your editor.</p>
-              <div class="row-actions">
-                <button class="btn btn-primary" data-goto="settings">Activate license</button>
-                <button class="btn" data-goto="pricing">See pricing</button>
-              </div>
+              <h2>Talk to your own AI here</h2>
+              <p>Connect Claude, ChatGPT or Antigravity. Then write what you want in Hindi, Hinglish or English and it edits your timeline.</p>
+              <button class="btn btn-primary" type="button" data-open-ai>Connect your AI</button>
             </div>
             <div class="chat-log" id="chat-log">
-              <div class="msg bot">Namaste! Main aapka AI editing assistant hoon. DaVinci Resolve, Premiere ya EDIUS me kya karna hai? Hindi, Hinglish ya English — kisi bhi bhasha me likhiye.</div>
+              <div class="msg bot">Namaste! Timeline me kya karna hai? Hindi, Hinglish ya English me likhiye.</div>
             </div>
             <div class="chips" id="chips">
-              <button class="chip">Gaana sun ke aur footage dekh ke 60s ka teaser khud cut karo, cuts beat par</button>
-              <button class="chip">Highlight me sabse emotional shots drop par rakho aur slow-mo do</button>
-              <button class="chip">DaVinci Resolve ka status batao</button>
-              <button class="chip">Is timeline par har 10 second me marker lagao</button>
-              <button class="chip">Music ko dialogue ke neeche duck karo</button>
-              <button class="chip">Warm wedding colour node tree banao</button>
+              <button class="chip">Gaana sun ke 60 second ka teaser banao, cuts beat par</button>
+              <button class="chip">Highlight me emotional shots drop par rakho, slow motion ke saath</button>
+              <button class="chip">Music ko dialogue ke neeche halka karo</button>
             </div>
             <form class="chat-input" id="chat-form">
-              <button class="btn" type="button" id="chat-attach" title="Gaana, image ya reference video jodiye — Smart AI use dekh/sun kar edit karega">📎 Attach</button>
-              <textarea id="chat-text" rows="1" placeholder="Jaise: “Is gaane par 60s teaser banao, reference jaisa look” — 📎 se song / image / video jodiye"></textarea>
+              <button class="icon-btn" type="button" id="chat-attach" title="Attach a song, image or reference video"><svg class="ico"><use href="#i-clip"/></svg></button>
+              <textarea id="chat-text" rows="1" placeholder="Kya karna hai, likhiye"></textarea>
+              <button class="link" type="button" id="chat-reset">New chat</button>
               <button class="btn btn-primary" type="submit" id="chat-send">Send</button>
-              <button class="btn" type="button" id="chat-reset" title="Start a new conversation">New chat</button>
             </form>
           </div>
         </section>
 
-        <!-- TOOLS -->
-        <section class="pane" id="pane-tools">
-          <div class="tools">
-            <div class="card">
-              <input type="text" id="tool-search" placeholder="Search tools — lut, timeline, audio, marker…">
-              <div class="tool-list" id="tool-list"><div class="muted">Loading tools…</div></div>
-            </div>
-            <div class="card">
-              <h3 id="tool-title">Choose a tool</h3>
-              <p class="muted" id="tool-desc">Every editing function the AI uses, available to run by hand.</p>
-              <form id="tool-form"></form>
-              <button class="btn btn-primary btn-block" id="btn-run-tool" disabled>Run tool</button>
-              <div class="console console-sm" id="tool-output"></div>
+        <!-- PLAN -->
+        <section class="pane narrow" id="pane-plan">
+          <div class="plan-now">
+            <div>
+              <h2 id="pf-plan">Free plan</h2>
+              <p class="hint" id="pf-line">Every feature works. The free plan has a daily limit.</p>
             </div>
           </div>
-        </section>
 
-        <!-- MY PROFILE -->
-        <section class="pane" id="pane-profile">
-          <div class="profile-head card">
-            <span class="avatar avatar-lg" id="pf-avatar">?</span>
-            <div class="pf-id">
-              <h2 id="pf-name">Guest</h2>
-              <div class="muted" id="pf-email">Activate a license to see your account</div>
-            </div>
-            <span class="plan-badge" id="pf-plan">Free Edition</span>
-          </div>
-
-          <div class="cards-3">
-            <div class="card metric"><span class="muted">Smart AI weddings</span><b id="lic-credits">—</b></div>
-            <div class="card metric"><span class="muted">Valid until</span><b id="lic-expiry">—</b></div>
-            <div class="card metric"><span class="muted">Computer ID</span><b><code id="lic-machine">…</code> <button class="link" id="btn-copy-machine">Copy</button></b></div>
-          </div>
-
-          <div class="profile-grid">
-            <div class="card">
-              <h3>License</h3>
-              <div class="hint error" id="lic-error" hidden></div>
-              <label class="lbl" for="lic-key">License key</label>
-              <input id="lic-key" type="text" placeholder="AVF-XXXXX-XXXXX-XXXXX-XXXXX" spellcheck="false" autocomplete="off">
-              <div class="row-actions" style="margin-top:12px">
-                <button class="btn btn-primary" id="btn-activate">Activate</button>
-                <button class="btn" id="btn-refresh-lic">Check again</button>
-                <button class="btn btn-ghost-danger" id="btn-remove-lic">Remove</button>
-              </div>
-              <p class="hint">A license works on one computer. To move it to a new computer, ask support to reset the computer lock.</p>
-            </div>
-            <div class="card">
-              <h3>Plans at a glance</h3>
+          <div class="plan-buy" id="plan-buy">
+            <div class="plan-what">
+              <h2>One plan, everything included</h2>
               <ul class="perks">
-                <li><b>Free</b> · every workflow and editor, <span class="free-limit-text">1 project per day</span></li>
-                <li><b>AI Editing</b> · unlimited projects — from <span class="price-local">₹399</span>/month</li>
-                <li><b>Smart AI Editing</b> · AI shot review, AI music &amp; voiceover, AI Assistant, unlimited editing included — from <span class="price-ai">₹999</span></li>
+                <li>Unlimited projects</li>
+                <li>Wedding, reels, YouTube, music video, podcast and class edits</li>
+                <li>DaVinci Resolve, Premiere Pro, EDIUS, Final Cut Pro and finished video</li>
+                <li>Smart AI with your own Claude, ChatGPT or Antigravity account</li>
+                <li>One computer, with updates</li>
               </ul>
-              <button class="btn btn-gold" data-goto="pricing">See plans &amp; pricing</button>
             </div>
-          </div>
-        </section>
-
-        <!-- PRICING -->
-        <section class="pane" id="pane-pricing">
-          <div class="pricing-intro">
-            <h2>Simple plans for every editor</h2>
-            <p class="muted">Pay with UPI, card or net banking. Your license key appears right after payment and is emailed to you.</p>
-          </div>
-
-          <div class="price-switch" id="price-switch">
-            <button data-group="local" class="active">AI Editing<span>Free · Monthly · Yearly</span></button>
-            <button data-group="ai">Smart AI Editing<span>Wedding packs · Unlimited</span></button>
-          </div>
-
-          <div class="price-group" id="group-local">
-            <div class="pg-head"><span class="muted">Automatic trimming, beat sync and silence cutting — everything runs on your computer.</span></div>
-            <div class="plans" id="plans-local">
-              <div class="plan card free-plan">
-                <h3>Free</h3>
-                <div class="price">₹0</div>
-                <div class="per">forever · with a daily limit</div>
-                <ul class="perks">
-                  <li class="free-limit-text">1 project per day</li>
-                  <li>All workflows &amp; editors</li>
-                  <li>Shake trim, beat sync, silence cut</li>
-                </ul>
-                <button class="btn btn-block" disabled>Current free plan</button>
-              </div>
+            <div class="plan-pay">
+              <div class="plan-options" id="plans-local"><div class="hint">Loading prices…</div></div>
+              <button class="btn btn-primary btn-lg btn-block" id="btn-buy" disabled>Buy now</button>
+              <p class="hint" id="plans-note"></p>
             </div>
           </div>
 
-          <div class="price-group" id="group-ai" hidden>
-            <div class="pg-head"><span class="muted">Smart AI watches your footage, picks the best moments and edits on your command. Unlimited AI Editing included.</span></div>
-            <div class="plans" id="plans-ai"><div class="muted">Loading plans…</div></div>
+          <div class="panel">
+            <h2>License</h2>
+            <div class="hint error" id="lic-error" hidden></div>
+            <div class="pick">
+              <input id="lic-key" type="text" placeholder="AVF-XXXXX-XXXXX-XXXXX-XXXXX" spellcheck="false" autocomplete="off" aria-label="License key">
+              <button class="btn btn-primary" id="btn-activate">Activate</button>
+            </div>
+            <div class="kv"><span>Valid until</span><b id="lic-expiry">—</b></div>
+            <div class="kv" id="row-credits" hidden><span>Smart AI pack weddings left</span><b id="lic-credits">—</b></div>
+            <div class="kv"><span>Computer ID</span><b><code id="lic-machine">…</code> <button class="link" id="btn-copy-machine">Copy</button></b></div>
+            <div class="row-actions">
+              <button class="btn btn-sm" id="btn-refresh-lic">Check again</button>
+              <button class="btn btn-sm btn-danger" id="btn-remove-lic">Remove from this computer</button>
+            </div>
           </div>
-
-          <div class="compare card">
-            <h3>What's included</h3>
-            <table>
-              <thead><tr><th></th><th>Free</th><th>AI Editing</th><th>Smart AI Editing</th></tr></thead>
-              <tbody>
-                <tr><td>Projects per day</td><td>1</td><td>Unlimited</td><td>Unlimited</td></tr>
-                <tr><td>Wedding, Reels, YouTube, Music, Podcast, Tutorial</td><td>✓</td><td>✓</td><td>✓</td></tr>
-                <tr><td>DaVinci Resolve · Premiere Pro · EDIUS</td><td>✓</td><td>✓</td><td>✓</td></tr>
-                <tr><td>Smart AI shot review</td><td>—</td><td>—</td><td>✓</td></tr>
-                <tr><td>AI background music &amp; voiceover</td><td>—</td><td>—</td><td>✓</td></tr>
-                <tr><td>Smart AI Assistant (Hindi · Hinglish · English)</td><td>—</td><td>—</td><td>✓</td></tr>
-              </tbody>
-            </table>
-          </div>
-          <p class="hint" id="plans-note"></p>
         </section>
 
         <!-- SETTINGS -->
-        <section class="pane" id="pane-settings">
-          <div class="settings">
-            <div class="card">
-              <h3>Smart AI · Advanced</h3>
-              <label class="people-consent" style="margin:4px 0 6px">
-                <input type="checkbox" id="chk-allow-code">
-                <span><b>Smart AI ko is computer par apna code chalane do</b> — jab koi tool kaam na kare, Smart AI (Claude Code ki tarah) khud Python script likh kar chalata hai.</span>
-              </label>
-              <p class="hint" id="allow-code-note" style="margin:0"></p>
+        <section class="pane narrow" id="pane-settings">
+          <div class="panel">
+            <div class="block-head">
+              <div><h2>Your AI</h2><p class="hint" id="set-ai-line">Not connected. The built-in AI makes your edits.</p></div>
+              <button class="btn btn-primary" type="button" id="btn-set-ai" data-open-ai>Connect</button>
             </div>
-            <div class="card">
-              <h3>Claude Desktop <span class="opt">optional</span></h3>
-              <p class="hint" style="margin:-6px 0 10px">Only needed if you also want to control your editors from the separate Claude Desktop app. The built-in AI Assistant works without this.</p>
-              <div class="kv"><span>Claude Desktop</span><b id="set-claude">—</b></div>
-              <div class="kv"><span>DaVinci Resolve</span><b id="set-resolve">—</b></div>
-              <div class="kv"><span>Premiere Pro</span><b id="set-premiere">—</b></div>
-              <p class="hint">DaVinci Resolve → Preferences → System → General → set <b>External scripting using</b> to <b>Local</b>.</p>
-              <div class="row-actions">
-                <button class="btn" id="btn-connect-2">Connect Claude Desktop</button>
-                <button class="btn" id="btn-test-resolve">Test DaVinci</button>
-              </div>
-            </div>
+            <div class="kv" id="row-model" hidden><span>Model</span><select id="ai-model" aria-label="AI model"></select></div>
+          </div>
 
-            <div class="card span-2">
-              <div class="log-head"><h3>Diagnostics</h3><button class="btn btn-sm" id="btn-diag">Refresh</button></div>
-              <div class="diag" id="diag"><span class="muted">Loading…</span></div>
+          <div class="panel">
+            <h2>Editing programs</h2>
+            <div class="kv"><span>DaVinci Resolve</span><b id="set-resolve">—</b></div>
+            <div class="kv"><span>Premiere Pro</span><b id="set-premiere">—</b></div>
+            <div class="kv" id="row-edius"><span>EDIUS</span><b id="set-edius">—</b></div>
+            <div class="kv" id="row-fcp" hidden><span>Final Cut Pro</span><b id="set-fcp">—</b></div>
+            <p class="hint" id="set-resolve-help"></p>
+            <button class="btn btn-sm" id="btn-test-resolve">Test DaVinci connection</button>
+          </div>
+
+          <div class="panel">
+            <div class="block-head">
+              <div><h2>Updates</h2><p class="hint" id="set-update">Updates download by themselves and install when you close the app.</p></div>
+              <button class="btn btn-sm" id="btn-check-update">Check now</button>
+            </div>
+          </div>
+
+          <details class="panel">
+            <summary><span>Advanced</span></summary>
+            <label class="check"><input type="checkbox" id="chk-allow-code"><span>Let Smart AI write and run its own scripts for effects and titles the app does not have<br><span class="hint" id="allow-code-note"></span></span></label>
+            <div class="kv"><span>Claude Desktop</span><b id="set-claude">—</b></div>
+            <div class="row-actions">
+              <button class="btn btn-sm" id="btn-connect-2">Connect Claude Desktop</button>
+              <button class="btn btn-sm" data-goto="tools">All tools</button>
+              <button class="btn btn-sm" id="btn-diag">Refresh diagnostics</button>
+            </div>
+            <div class="diag" id="diag"></div>
+          </details>
+        </section>
+
+        <!-- TOOLS (from Settings, Advanced) -->
+        <section class="pane" id="pane-tools">
+          <div class="tools">
+            <div class="panel">
+              <input type="text" id="tool-search" placeholder="Search tools" aria-label="Search tools">
+              <div class="tool-list" id="tool-list"><div class="hint">Loading tools…</div></div>
+            </div>
+            <div class="panel">
+              <h2 id="tool-title">Choose a tool</h2>
+              <p class="hint" id="tool-desc">Every editing function the AI uses, ready to run by hand.</p>
+              <form id="tool-form"></form>
+              <button class="btn btn-primary btn-block" id="btn-run-tool" disabled>Run tool</button>
+              <div class="console" id="tool-output"></div>
             </div>
           </div>
         </section>
@@ -624,65 +367,16 @@
     </main>
   </div>
 
-  <!-- SMART AI UPGRADE MODAL -->
-  <div id="smart-ai-modal" class="smart-ai-modal-overlay" hidden>
-    <div class="smart-ai-modal-card">
-      <div class="smart-ai-modal-header">
-        <div class="smart-ai-modal-title">
-          <span class="crown-icon-lg">👑</span>
-          <div>
-            <h3>Smart AI (Cloud AI) · Premium Feature</h3>
-            <p class="modal-sub">Powered by Claude 3.5 Sonnet &amp; Creative Director Engine</p>
-          </div>
-        </div>
-        <button type="button" class="btn-close-modal" id="btn-close-smart-ai-modal" title="Close">&times;</button>
+  <!-- CONNECT YOUR AI -->
+  <div class="overlay" id="ai-dialog" hidden>
+    <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="ai-dialog-title">
+      <div class="block-head">
+        <h2 id="ai-dialog-title">Connect your AI</h2>
+        <button class="icon-btn" type="button" id="ai-dialog-close" aria-label="Close"><svg class="ico"><use href="#i-x"/></svg></button>
       </div>
-      <div class="smart-ai-modal-body">
-        <p class="smart-ai-modal-desc">
-          Smart AI Cloud mode me har candidate shot ko analyze karta hai, YouTube/Reference video style follow karta hai, PSD/PNG motion graphics ads create karta hai, aur Hindi/Hinglish custom prompt ke mutabiq timeline arrange karta hai.
-        </p>
-        <div class="smart-ai-features-grid">
-          <div class="smart-feature-pill">
-            <span class="icon">🎬</span>
-            <div>
-              <b>Ads &amp; Motion Graphics</b>
-              <small>PSD/PNG layers + music se beat-matched viral ads</small>
-            </div>
-          </div>
-          <div class="smart-feature-pill">
-            <span class="icon">🔗</span>
-            <div>
-              <b>Reference Video Styling</b>
-              <small>YouTube/Reels pacing, typography &amp; visual hook match</small>
-            </div>
-          </div>
-          <div class="smart-feature-pill">
-            <span class="icon">🎯</span>
-            <div>
-              <b>Story &amp; Hook Director</b>
-              <small>Emotional scoring, hero moments &amp; beat snapping</small>
-            </div>
-          </div>
-          <div class="smart-feature-pill">
-            <span class="icon">🗣️</span>
-            <div>
-              <b>Hindi / Hinglish Prompts</b>
-              <small>Natural language me pure video ka creative control</small>
-            </div>
-          </div>
-        </div>
-        <div class="smart-ai-callout-note">
-          <span>💡 <b>Note:</b> Agar Smart AI OFF rahega toh inbuilt <b>Local AI Engine</b> chalega jo 100% Free hai aur koi API charge nahi lagta.</span>
-        </div>
-        <div class="smart-ai-modal-actions">
-          <button type="button" class="btn-gold-action" id="btn-modal-upgrade">
-            ⚡ View Plans &amp; Upgrade (from ₹999)
-          </button>
-          <button type="button" class="btn-subtle-action" id="btn-modal-free">
-            Continue with Free Local AI
-          </button>
-        </div>
-      </div>
+      <p class="hint">Smart AI works on your own account, with your own limit. Choose the one you have.</p>
+      <div class="ai-list" id="ai-list"></div>
+      <div class="ai-msg" id="ai-msg" hidden></div>
     </div>
   </div>
 

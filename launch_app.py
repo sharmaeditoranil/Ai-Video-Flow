@@ -190,8 +190,10 @@ def run_dashboard():
     from packages.licensing.license_manager import license_manager
     license_manager.refresh_in_background()
 
-    # Native window: the app quits when the window is closed
+    # Native window: the app quits when the window is closed (a downloaded update then installs by itself)
     if open_native_window():
+        from packages.licensing.updater import updater
+        updater.install_on_exit()
         return
 
     open_app_window()
@@ -217,7 +219,10 @@ def run_script_mode() -> bool:
 if __name__ == "__main__":
     if run_script_mode():
         sys.exit(0)
-    if is_mcp_mode():
+    if "--avf-tool-bridge" in sys.argv:   # Smart AI's tools for the editor's own AI program (own_ai.py)
+        from packages.ai_engine.own_ai import run_tool_bridge
+        run_tool_bridge()
+    elif is_mcp_mode():
         from packages.mcp_server.server import run_mcp_server
         run_mcp_server()
     else:

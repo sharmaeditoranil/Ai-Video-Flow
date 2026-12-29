@@ -168,7 +168,8 @@ def transcribe_local(path: str, start: float = 0.0, end: Optional[float] = None,
         for w in (sgm.words or []):
             text = (w.word or "").strip()
             if text:
-                words.append({"text": text, "start": round(float(w.start) + start, 3), "end": round(float(w.end) + start, 3)})
+                words.append({"text": text, "start": round(float(w.start) + start, 3), "end": round(float(w.end) + start, 3),
+                              "p": round(float(getattr(w, "probability", 1.0) or 0), 2)})
     return {"text": " ".join(w["text"] for w in words), "words": words, "language": getattr(info, "language", None),
             "engine": "local"}
 
@@ -192,7 +193,11 @@ def split_lines(words: List[Dict[str, Any]], max_gap: float = 0.6, max_words: in
         text = " ".join(w["text"] for w in ln).strip()
         text = re.sub(r"\s+([,.?!।])", r"\1", text)
         if text:
-            out.append({"text": text, "start": round(float(ln[0]["start"]), 2), "end": round(float(ln[-1]["end"]), 2)})
+            line = {"text": text, "start": round(float(ln[0]["start"]), 2), "end": round(float(ln[-1]["end"]), 2)}
+            heard = [float(w["p"]) for w in ln if w.get("p") is not None]
+            if heard:
+                line["sure"] = round(sum(heard) / len(heard), 2)
+            out.append(line)
     return out
 
 
@@ -204,6 +209,18 @@ EMOTION_WORDS = [
     "धन्यवाद", "सपना", "रिश्ता", "ਪਿਆਰ", "ਹਮੇਸ਼ਾ", "ਖੁਸ਼", "ਦਿਲ",
 ]
 FILLER = {"um", "umm", "uh", "hmm", "haan", "ok", "okay", "acha", "accha", "theek", "so", "like", "yeah"}
+
+
+def clear_line(line: Dict[str, Any], language: Optional[str] = None) -> bool:
+    """False for lines the speech model only guessed (song playing, crowd noise): no wrong words in a film."""
+    if line.get("sure") is not None and float(line["sure"]) < SURE_ENOUGH:
+        return False
+    words = [w.strip(".,?!।").lower() for w in (line.get("text") or "").split()]
+    pairs = list(zip(words, words[1:]))         # "bhi aap bhi aap": the model is stuck, nobody talks like that
+    return len(words) >= 3 and len(set(words)) >= 0.6 * len(words) and len(set(pairs)) == len(pairs)
+
+
+SURE_ENOUGH = 0.8
 
 
 def score_line(text: str, seconds: float) -> float:

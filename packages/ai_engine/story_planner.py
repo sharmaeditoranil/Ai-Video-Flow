@@ -18,6 +18,28 @@ import re
 from typing import List, Dict, Any, Optional, Tuple
 
 
+FILM_WORDS = {"teaser": ("teaser", "trailer", "टीज़र", "टीजर"), "highlight": ("highlight", "हाइलाइट"), "reel": ("reel", "short", "रील"),
+              "same_day": ("same day", "same-day", "sde"), "full_film": ("full film", "full movie", "long film", "फुल फिल्म")}
+
+
+def asked_seconds(instructions: str, film: str) -> Optional[float]:
+    """The length the editor asked for this film ("60 sec teaser aur 5 min highlight"). A length that names another
+    film does not count; one that names none counts for every film."""
+    txt = (instructions or "").lower()
+    named = [(m.start(), f) for f, words in FILM_WORDS.items() for w in words for m in re.finditer(re.escape(w), txt)]
+    for m in re.finditer(r"(\d+(?:\.\d+)?)\s*(seconds?|secs?|sekund|s|minutes?|minat|mins?|m|सेकंड|मिनट)(?![a-z])", txt):
+        secs = float(m.group(1)) * (60.0 if m.group(2)[0] in "mम" else 1.0)
+        if not 10.0 <= secs <= 7200.0:
+            continue
+        after = [(p - m.end(), f) for p, f in named if 0 <= p - m.end() <= 14
+                 and not re.search(r"[,;&+\n]|\baur\b|\band\b|और", txt[m.end():p])]
+        before = [(m.start() - p, f) for p, f in named if 0 < m.start() - p <= 24]
+        owner = min(after)[1] if after else min(before)[1] if before else None
+        if owner in (None, film):
+            return secs
+    return None
+
+
 def parse_prompt_directives(instructions: str) -> Dict[str, Any]:
     """
     Parses user natural language editing prompts (Hindi, Hinglish, English) into
@@ -180,6 +202,9 @@ UNION = ["varmala", "pheras", "sindoor", "nikah", "anand_karaj", "muhurtham"]
 FAREWELL = ["vidaai", "reception", "couple_shoot"]
 KNOWN_MOMENTS = sorted(set(ANTICIPATION + CELEBRATION + UNION + FAREWELL))
 
+# Where an act's shots are in the day when nothing tells the rituals apart (share of the clips, in shoot order)
+USUAL_PLACE = ((ANTICIPATION, 0.0, 0.40), (CELEBRATION, 0.25, 0.70), (UNION, 0.50, 0.85), (FAREWELL, 0.75, 1.0))
+
 # (act, share of the duration, moments, mood, cut length range in seconds)
 STORY_TEMPLATES: Dict[str, List[Tuple[str, float, List[str], str, Tuple[float, float]]]] = {
     "teaser": [
@@ -306,7 +331,7 @@ def _golden_entry(clip: Dict[str, Any], cut_dur: float, t: float, speed: float, 
                 b = min(dur, e)
                 a = max(s, b - need)
         else:
-            a = max(0.0, s)
+            a = max(0.0, min(s, dur - need))        # start a little earlier instead of running out of picture
             b = min(dur, a + need)
     return {
         "clip_name": os.path.basename(clip.get("file_path", "")),
@@ -348,10 +373,126 @@ def _why(act: str, c: Dict[str, Any], extra: str = "") -> str:
     return f"{text} — {note}" if note else text
 
 
+def shot_id(c: Dict[str, Any]) -> str:
+    """One shot is one file, except for the extra takes cut out of a long clip."""
+    return c.get("shot_id") or c.get("file_path") or ""
+
+
+def _pair(c: Dict[str, Any]) -> bool:
+    """The couple, or (when nobody was named) two clear faces together."""
+    faces = c.get("faces") or {}
+    return _is_couple(c) or (faces.get("count") == 2 and float(faces.get("biggest") or 0) >= 0.08)
+
+
+SAME_ANGLE_MAX = 4              # extra takes never bring one angle above this many shots
+ACT_GROWTH = {"calm": 1.5, "hook": 1.0}     # how far these acts may grow when others lack footage
+
+
+def _face_seen(c: Dict[str, Any]) -> bool:
+    """False when the face is hidden (hand, veil, turned away) at the moment the shot would show."""
+    return c.get("face_at_peak") is not False
+
+
+def _people_in(c: Dict[str, Any]) -> bool:
+    return int((c.get("faces") or {}).get("count") or 0) > 0 or bool(c.get("people_roles"))
+
+
+GETTING_READY = ("bridal_prep", "groom_prep", "getting_ready", "mehndi", "haldi")
+
+
+def extra_takes(clips: List[Dict[str, Any]], seconds: float) -> List[Dict[str, Any]]:
+    """Long clips hold more than one good moment. Returns further shots from them (never overlapping the clip's best
+    moment or each other), best first, enough for about `seconds` of film."""
+    out = []
+    for c in clips:
+        dur = float(c.get("duration") or 0)
+        if c.get("is_still") or c.get("tier") == "C" or dur < 8.0:
+            continue
+        a = max(0.4, float(c.get("action_start_seconds", 0.0) or 0.0))
+        b = min(dur - 0.6, float(c.get("action_end_seconds", dur) or dur))
+        peak = float(c.get("action_peak_seconds", (a + b) / 2) or (a + b) / 2)
+        curve = c.get("motion_curve") or []
+        slot, at, takes = 4.0, a, []
+        while at + slot <= b:
+            if at < peak + 2.6 and at + slot > peak - 1.4:
+                at = peak + 2.6
+                continue
+            part = [float(x) for x in curve[int(at): int(at + slot) + 1]] or [50.0]
+            move = sum(part) / len(part)
+            top = at + 0.5 + max(range(len(part)), key=lambda i: part[i])
+            if move >= 35.0:
+                q = max(0.0, float(c.get("quality_score", 0) or 0) - 8.0 + (move - 60.0) * 0.05)
+                take = dict(c, shot_id=f"{c['file_path']}#{at:.1f}", quality_score=round(q, 1), audio_type="",
+                            action_start_seconds=round(at, 2), action_end_seconds=round(at + slot, 2),
+                            action_peak_seconds=round(min(top, at + slot - 1.0), 2), take=len(takes) + 2)
+                take.pop("vow_line", None)
+                takes.append(take)
+            at += slot + 0.5
+        out.extend(sorted(takes, key=lambda x: x["quality_score"], reverse=True)[:3])
+    out.sort(key=lambda x: (x["take"], -x["quality_score"]))
+    keep, total = [], 0.0
+    shown: Dict[Any, int] = {}
+    for c in clips:
+        shown[c.get("setup")] = shown.get(c.get("setup"), 0) + 1
+    for take in out:
+        if total >= seconds:
+            break
+        look = take.get("setup")
+        if look is not None and shown.get(look, 0) >= SAME_ANGLE_MAX:
+            continue                                # a shorter film is better than the same picture over and over
+        shown[look] = shown.get(look, 0) + 1
+        keep.append(take)
+        total += 2.2
+    return keep
+
+
 def assemble_story(clips: List[Dict[str, Any]], plan: Dict[str, Any], target_duration: float,
                    beat_times: Optional[List[float]] = None, directives: Optional[Dict[str, Any]] = None,
                    ref_pattern: Optional[List[float]] = None,
                    music: Optional[Dict[str, Any]] = None) -> Tuple[List[Dict[str, Any]], float]:
+    """The film at the length that was asked for. An act without enough footage used to leave the film short; now its
+    time goes to the acts that have good shots left, and when the folder has too few clips, long clips give a second
+    and third moment."""
+    acts = [a for a in plan["acts"] if a["seconds"] > 0]
+    usable = [c for c in clips if c.get("file_path") and c.get("tier") != "C"]
+    mean = (sum(sum(a["cut"]) / 2 * a["seconds"] for a in acts) / max(0.1, sum(a["seconds"] for a in acts))) if acts else 2.0
+    supply = sum(min(mean, float(c.get("duration") or mean)) for c in usable)
+    pool = list(clips)
+    if supply < target_duration * 1.3:
+        takes = extra_takes(usable, target_duration * 1.5 - supply)
+        by_file: Dict[str, List[Dict[str, Any]]] = {}
+        for t in takes:
+            by_file.setdefault(t["file_path"], []).append(t)
+        pool = [x for c in clips for x in [c] + sorted(by_file.get(c.get("file_path"), []), key=lambda t: t["action_start_seconds"])]
+    seconds = [float(a["seconds"]) for a in plan["acts"]]
+    most = [s * ACT_GROWTH.get(a.get("mood"), 99.0) for a, s in zip(plan["acts"], seconds)]
+    best = None
+    for _ in range(5):
+        trial = dict(plan, acts=[dict(a, seconds=s) for a, s in zip(plan["acts"], seconds)])
+        entries, total, spare = _assemble(pool, trial, target_duration, beat_times, directives, ref_pattern, music)
+        if best is None or abs(target_duration - total) < abs(target_duration - best[1]) - 0.05:
+            best = (entries, total, trial)
+        short = target_duration - total
+        room = sum(spare.values())
+        if short <= max(1.5, 0.03 * target_duration) or room <= 0:
+            break
+        grown = [min(m, s + short * 1.15 * spare.get(a["name"], 0.0) / room) for a, s, m in zip(plan["acts"], seconds, most)]
+        if grown == seconds:
+            if all(a.get("mood") in ACT_GROWTH or not spare.get(a["name"]) and not any(e.get("act") == a["name"] for e in entries)
+                   for a in plan["acts"]) and max(most) < 99999:
+                most = [99999.0] * len(most)        # quiet footage only (a decor or ring film): let it fill the film
+                continue
+            break
+        seconds = grown
+    entries, total, trial = best
+    plan["music"] = trial["music"]
+    return entries, total
+
+
+def _assemble(clips: List[Dict[str, Any]], plan: Dict[str, Any], target_duration: float,
+              beat_times: Optional[List[float]] = None, directives: Optional[Dict[str, Any]] = None,
+              ref_pattern: Optional[List[float]] = None,
+              music: Optional[Dict[str, Any]] = None) -> Tuple[List[Dict[str, Any]], float, Dict[str, float]]:
     """Fills the Edit Plan's acts with shots. Rules: strongest hook first; acts follow the wedding order;
     inside an act shots stay in shoot order; no same person with the same framing back to back; vary
     wide / mid / close; balance bride and groom screen time; hero couple shot at the end; slow motion
@@ -360,7 +501,8 @@ def assemble_story(clips: List[Dict[str, Any]], plan: Dict[str, Any], target_dur
     With `music` (BeatAnalyzer result, STEP 5): energy acts cut on beats, emotional acts on whole bars;
     the shot after a drop / chorus start is the best one available; vows / speech clips play with their
     own sound in instrumental parts while the music ducks -18 dB; the edit ends on the song's end or a bar.
-    Music decisions are stored in plan["music"] (duck_regions, music_out)."""
+    Music decisions are stored in plan["music"] (duck_regions, music_out). Also returns, per act, the seconds of good
+    footage that found no place."""
     directives = directives or {}
     pace = float(directives.get("pace_factor", 1.0) or 1.0)
     gentle = bool(directives.get("gentle_slow_motion"))
@@ -369,6 +511,9 @@ def assemble_story(clips: List[Dict[str, Any]], plan: Dict[str, Any], target_dur
     need_total = max(8, int(target_duration / 1.6))
     pool = [c for c in drop_rejects(clips, need_total) if c.get("file_path")]
     used: set = set()
+    placed: List[Dict[str, Any]] = []
+    spare: Dict[str, float] = {}
+    seen: Dict[Any, int] = {}                   # how often each angle is already in the film
     screen = {"bride": 0.0, "groom": 0.0}
     entries: List[Dict[str, Any]] = []
     t = 0.0
@@ -380,6 +525,7 @@ def assemble_story(clips: List[Dict[str, Any]], plan: Dict[str, Any], target_dur
     hits = [h for h in hits if 3.0 <= h <= target_duration - 3.0]
     instrumental = [(float(a), float(b)) for a, b in (music.get("instrumental_regions") or []) if b - a >= 3.0]
     speech_pool = sorted((c for c in pool if c.get("audio_type") == "speech" and not c.get("is_still")
+                          and not c.get("speech_unclear")
                           and ((c.get("faces") or {}).get("count") or _is_couple(c))), key=lambda c: c.get("quality_score", 0), reverse=True)
     if any(c.get("vow_line") for c in speech_pool):
         # STEP 6: only the chosen lines, best first
@@ -404,7 +550,8 @@ def assemble_story(clips: List[Dict[str, Any]], plan: Dict[str, Any], target_dur
             target = at + cut
             tol = 0.55 if energy else (1.0 if grid is bars else 0.75)
             min_cut = 0.7 if energy else 1.0
-            near = [b for b in grid if b >= at + min_cut and abs(b - target) < tol]
+            near = [b for b in grid if b >= at + min_cut and abs(b - target) < tol] \
+                or [b for b in beat_times or [] if b >= at + 0.7 and abs(b - target) < 0.55]    # no bar in reach: a beat
             if near:
                 cut = round(min(near, key=lambda b: abs(b - target)) - at, 2)
         # end exactly on a drop so the next shot lands on it: shorten when the drop falls inside this cut,
@@ -422,13 +569,27 @@ def assemble_story(clips: List[Dict[str, Any]], plan: Dict[str, Any], target_dur
         if not speech:
             cut = snap(cut, t, energy)
         slow = mood in ("hook", "emotion") and c.get("shot_type") in ("close_up", "mid", "detail")
-        fast = energy and (clip_moment(c) in ("sangeet", "baraat", "jaggo") or c.get("camera_move") in ("pan", "orbit"))
+        # speeding up suits dancing and sweeping wides, never a face
+        dancing = clip_moment(c) in ("sangeet", "baraat", "jaggo") and c.get("moment_source") not in ("visual", "event")
+        fast = energy and c.get("shot_type") != "close_up" and (
+            dancing or (c.get("camera_move") in ("pan", "orbit") and c.get("shot_type") in ("wide", "extreme_wide")))
         if c.get("is_still"):
             speed, label = 1.0, "Motion Graphics / Ken Burns Pan-Zoom"
         elif speech:
             speed, label = 1.0, "Normal Speed (live sound)"
         else:
             speed, label = retime_for(slow, fast, float(c.get("native_fps", 25.0)), gentle)
+        if not speech and not c.get("is_still") and float(c.get("duration") or 0) > 0:
+            # never longer than the clip itself: a short clip ends on the last beat it can reach
+            whole = float(c["duration"]) - 1.0 / max(1.0, float(c.get("native_fps", 25.0)))
+            if c.get("take"):
+                whole = min(whole, float(c["action_end_seconds"]) - float(c["action_start_seconds"]))
+            if cut * speed > whole and speed > 1.0:
+                speed, label = 1.0, "Normal Speed"
+            room = whole / speed
+            if cut > room:
+                fits = [b - t for b in (beat_times or []) if t + 0.6 <= b <= t + room]
+                cut = round(fits[-1], 2) if fits else math.floor(room * 100) / 100
         win = vow_window(c) if speech else None
         e = _golden_entry(c, cut, t, speed, label, window=win)
         e.update(role=f"{act['name']}", act=act["name"], why=why, duck_music=speech, keep_audio=speech)
@@ -441,7 +602,10 @@ def assemble_story(clips: List[Dict[str, Any]], plan: Dict[str, Any], target_dur
             e["vow_text"] = line["text"]
             captions.append(cap)
         entries.append(e)
-        used.add(c["file_path"])
+        used.add(shot_id(c))
+        placed.append(c)
+        if c.get("setup") is not None:
+            seen[c["setup"]] = seen.get(c["setup"], 0) + 1
         who = person_key(c)
         if who == "couple":
             screen["bride"] += cut
@@ -456,7 +620,7 @@ def assemble_story(clips: List[Dict[str, Any]], plan: Dict[str, Any], target_dur
         if priorities and any(matches(c, p) for p in priorities):
             s += 30
         if act["mood"] == "emotion":
-            s += 0.1 * float(c.get("ai_emotion", 0) or 0) + (6 if _is_couple(c) else 0)
+            s += 0.1 * float(c.get("ai_emotion", 0) or 0) + (6 if _is_couple(c) else 5 if _pair(c) else 0)
         if act["mood"] == "energy" and c.get("camera_move") in ("pan", "orbit", "push_in", "drone"):
             s += 4
         who = person_key(c)
@@ -468,17 +632,48 @@ def assemble_story(clips: List[Dict[str, Any]], plan: Dict[str, Any], target_dur
                 s -= 6
                 if who and who == person_key(prev):
                     s -= 25
+            # the same angle again, or the same clip again, looks like a mistake
+            for back, p in enumerate(reversed(placed[-6:])):
+                if p["file_path"] == c["file_path"]:
+                    s -= 60 - 6 * back
+                elif c.get("setup") is not None and p.get("setup") == c["setup"]:
+                    s -= (34, 24, 15, 8, 4, 0)[back]
+        if not _face_seen(c):
+            s -= 8
+        if len(placed) >= 2 and c.get("shot_type") == "detail" and all(p.get("shot_type") == "detail" for p in placed[-2:]):
+            s -= 12                                 # after two details people want to see a face or the place
+        if float(c.get("duration") or 9) < act["cut"][0] and not c.get("is_still"):
+            s -= 10                                 # too short for this act's rhythm
         return s
+
+    def choose(cands: List[Dict[str, Any]], act: Dict[str, Any], count: int) -> List[Dict[str, Any]]:
+        """The best `count` shots, but different ones: every further shot of an angle counts less."""
+        left = [(score(c, act, None), c) for c in cands]
+        times = dict(seen)
+        out: List[Dict[str, Any]] = []
+        while left and len(out) < count:
+            i = max(range(len(left)), key=lambda k: left[k][0] - 12 * times.get(left[k][1].get("setup"), 0))
+            c = left.pop(i)[1]
+            out.append(c)
+            if c.get("setup") is not None:
+                times[c["setup"]] = times.get(c["setup"], 0) + 1
+        return out
 
     acts = [a for a in plan["acts"] if a["seconds"] > 0]
     hook_act = next((a for a in acts if a["mood"] == "hook"), None)
     body_acts = [a for a in acts if a is not hook_act]
 
     # Hero ending: reserved first so the best couple shot is kept for the last frame
-    end_pool = [c for c in pool if not c.get("is_still")]
-    end_pref = [c for c in end_pool if clip_moment(c) in FAREWELL + ["couple_shoot"]] or end_pool
-    ending = max(end_pref, key=lambda c: (c.get("tier") == "A", _is_couple(c), c.get("shot_type") in ("close_up", "mid"),
-                                          c.get("quality_score", 0)), default=None)
+    end_pool = [c for c in pool if not c.get("is_still") and not c.get("take")]
+    end_pref = [c for c in end_pool if clip_moment(c) in FAREWELL + ["couple_shoot"]]
+    if end_pref or any(_is_couple(c) for c in end_pool):
+        ending = max(end_pref or end_pool, key=lambda c: (c.get("tier") == "A", _is_couple(c), c.get("shot_type") in ("close_up", "mid"),
+                                                          c.get("quality_score", 0)), default=None)
+    else:
+        # nobody was named: the last part of the day, two people together before one alone, face visible, long enough
+        late = end_pool[-max(4, len(end_pool) // 3):]
+        ending = max(late, key=lambda c: (float(c.get("duration") or 0) >= 2.4, _face_seen(c), _pair(c), float((c.get("faces") or {}).get("eyes_open") or 0) >= 0.5,
+                                          c.get("tier") == "A", c.get("shot_type") in ("close_up", "mid"), c.get("quality_score", 0)), default=None)
     end_cut = max(2.4, (body_acts[-1]["cut"][1] if body_acts else 2.6) + 0.6)
 
     # Hook: strongest shot, matching the editor's hook request when there is one
@@ -487,7 +682,7 @@ def assemble_story(clips: List[Dict[str, Any]], plan: Dict[str, Any], target_dur
                 "varmala": ["varmala", "jaimala", "garland"], "wide": ["drone", "wide", "venue", "decor"]}.get(hook_pref, [hook_pref] if hook_pref else [])
     hook_pool = [c for c in pool if c is not ending and not c.get("is_still")] or [c for c in pool if c is not ending]
     if hook_pool:
-        hook = max(hook_pool, key=lambda c: (any(matches(c, k) for k in hook_kws), c.get("tier") == "A", _is_couple(c),
+        hook = max(hook_pool, key=lambda c: (any(matches(c, k) for k in hook_kws), c.get("tier") == "A" and _face_seen(c), _is_couple(c),
                                              c.get("shot_type") in ("close_up", "mid"), c.get("quality_score", 0)))
         act = hook_act or {"name": "Hook", "mood": "hook", "cut": [1.8, 2.4], "seconds": 2.0}
         place(hook, max(1.4, 2.0 * pace), act, _why("Hook", hook, "strongest opening"))
@@ -502,25 +697,31 @@ def assemble_story(clips: List[Dict[str, Any]], plan: Dict[str, Any], target_dur
         budget_end = min(target_duration - (end_cut if ending is not None else 0.0), t + act["seconds"])
         cuts = [c * pace for c in act["cut"]]
         need = max(1, int(math.ceil(act["seconds"] / max(0.7, sum(cuts) / 2))))
-        cands = [c for c in ordered if c["file_path"] not in used and c is not ending
+        cands = [c for c in ordered if shot_id(c) not in used and c is not ending
                  and act["moments"] and clip_moment(c) in act["moments"]]
         if len(cands) < need:
-            lo_i, hi_i = int(n * start_share), max(int(n * start_share) + 1, int(math.ceil(n * end_share)))
-            extra = [c for c in ordered[lo_i:hi_i] if c["file_path"] not in used and c is not ending
+            lo, hi = start_share, end_share
+            if not cands:                           # ritual unknown: where it usually is in a wedding day
+                lo, hi = next(((a, b) for names, a, b in USUAL_PLACE if act["moments"] and set(act["moments"]) <= set(names)), (lo, hi))
+            lo_i, hi_i = int(n * lo), max(int(n * lo) + 1, int(math.ceil(n * hi)))
+            extra = [c for c in ordered[lo_i:hi_i] if shot_id(c) not in used and c is not ending
                      and c not in cands and not (clip_moment(c) and act["moments"] and clip_moment(c) not in act["moments"]
                                                  and clip_moment(c) in KNOWN_MOMENTS)]
             cands += extra
         start_share = end_share
         # best `need` shots of the act, then shown in shoot order with the sequence rules
-        best = sorted(cands, key=lambda c: score(c, act, None), reverse=True)[:need]
+        best = choose(cands, act, need)
         queue = sorted(best, key=lambda c: chron[id(c)])
+        reserve = choose([c for c in cands if not any(c is b for b in best)], act, len(cands))
         k = 0
-        while queue and t < budget_end - 0.4:
-            prev_clip = next((c for c in reversed(pool) if entries and c["file_path"] == entries[-1]["file_path"]), None)
+        while (queue or reserve) and t < budget_end - 0.4:
+            if not queue:
+                queue.append(reserve.pop(0))        # short clips left some time over
+            prev_clip = placed[-1] if placed else None
             # vows / speech with their own sound, inside an instrumental part of the song
             if act["mood"] == "emotion" and speech_pool and len(duck) < max_speech:
                 reg = next(((a, b) for a, b in instrumental if a - 0.5 <= t < b - 2.5), None)
-                free = [c for c in speech_pool if c["file_path"] not in used and c is not ending]
+                free = [c for c in speech_pool if shot_id(c) not in used and c is not ending]
                 sc = next((c for c in free if clip_moment(c) in act["moments"]), None) \
                     or next((c for c in free if not clip_moment(c)), None)   # never another ritual's vows
                 if reg and sc is not None:
@@ -541,24 +742,37 @@ def assemble_story(clips: List[Dict[str, Any]], plan: Dict[str, Any], target_dur
                             continue
                     if not queue:
                         break
-            window = queue[:3]
+            window = queue[:5]
             extra = ""
             if on_hit[0]:
                 pick = max(queue, key=lambda c: score(c, act, prev_clip) + (12 if c.get("tier") == "A" else 0))
                 extra = "on the drop"
                 on_hit[0] = False
             else:
-                pick = max(window, key=lambda c: score(c, act, prev_clip) - 3 * window.index(c))
+                pick = max(window, key=lambda c: score(c, act, prev_clip) - 3 * next(i for i, w in enumerate(window) if w is c))
             queue.remove(pick)
+            if len(placed) >= 3 and not any(_people_in(p) for p in placed[-3:]) and not _people_in(pick) and not extra:
+                # dress, shoes, decor… and then nobody for a minute: cut to a face from the same part of the day
+                here = chron[id(pick)]
+                near = [c for c in ordered if shot_id(c) not in used and c is not ending and _people_in(c) and _face_seen(c)
+                        and not any(c is q for q in queue) and (not clip_moment(c) or not clip_moment(pick) or clip_moment(c) == clip_moment(pick)
+                                                                or c.get("moment_source") in ("visual", "event", "unknown") or clip_moment(pick) == "decor"
+                                                                and clip_moment(c) in GETTING_READY)
+                        and 0 <= chron[id(c)] - here <= max(8, 0.35 * n)]
+                if near:
+                    queue.insert(0, pick)
+                    pick = max(near[:10], key=lambda c: score(c, act, prev_clip))
+                    extra = "a face between the details"
             cut = cuts[k % 2] if len(cuts) > 1 else cuts[0]
             k += 1
             if not extra and prev_clip is not None and pick.get("shot_type") != prev_clip.get("shot_type"):
                 extra = f"after a {SHOT_LABEL.get(prev_clip.get('shot_type'), 'shot')}"
             place(pick, min(cut, max(0.7, budget_end - t)) if budget_end - t < cut else cut, act, _why(act["name"], pick, extra))
+        spare[act["name"]] = spare.get(act["name"], 0.0) + sum(cuts) / 2 * len([c for c in queue + reserve if shot_id(c) not in used])
         if t >= target_duration - (end_cut if ending is not None else 0.0) - 0.3:
             break
 
-    if ending is not None and ending["file_path"] not in used:
+    if ending is not None and shot_id(ending) not in used:
         last = body_acts[-1] if body_acts else {"name": "Ending", "mood": "emotion", "cut": [2.6, 3.4]}
         place(ending, end_cut, dict(last, name="Hero ending"),
               _why("Hero ending", ending, "best couple shot to close" if _is_couple(ending) else "strongest shot to close"))
@@ -576,7 +790,7 @@ def assemble_story(clips: List[Dict[str, Any]], plan: Dict[str, Any], target_dur
                 end_target, how = nb, "bar"
         if end_target is not None:
             last = entries[-1]
-            src = next((c for c in pool if c["file_path"] == last["file_path"]), {})
+            src = placed[-1]
             fps = float(src.get("native_fps", 25.0))
             spd = float(last.get("speed", 1.0)) or 1.0
             new_d = end_target - last["timeline_start"]
@@ -601,7 +815,26 @@ def assemble_story(clips: List[Dict[str, Any]], plan: Dict[str, Any], target_dur
                      "how": how or "fade"}
     auto_finish(entries, {a["name"]: a["mood"] for a in acts})
     plan["music"] = {"duck_regions": duck, "music_out": music_out, "hits": hits, "captions": captions}
-    return entries, t
+    return entries, t, spare
+
+
+def edit_check(entries: List[Dict[str, Any]], clips: List[Dict[str, Any]], target: float,
+               beat_times: Optional[List[float]] = None) -> Dict[str, Any]:
+    """Looks over a finished cut the way an editor would before showing it: length, repeats, rhythm."""
+    setup = {c.get("file_path"): c.get("setup") for c in clips}
+    looks = [setup.get(e.get("file_path")) for e in entries]
+    beats = sorted(beat_times or [])
+    on = [e for e in entries[:-1] if any(abs(float(e["timeline_end"]) - b) <= 0.06 for b in beats)] if beats else []
+    short = 0
+    by = {c.get("file_path"): c for c in clips}
+    for e in entries:
+        c = by.get(e.get("file_path")) or {}
+        got = (e["out_frame"] - e["in_frame"]) / float(c.get("native_fps") or 25.0) / float(e.get("speed") or 1.0)
+        short += 0 if c.get("is_still") else int(got < float(e["duration"]) - 0.09)
+    total = float(entries[-1]["timeline_end"]) if entries else 0.0
+    return {"seconds": round(total, 1), "target": target, "shots": len(entries), "angles": len({x for x in looks if x is not None}),
+            "same_angle_twice": sum(1 for a, b in zip(looks, looks[1:]) if a is not None and a == b),
+            "on_beat": round(100 * len(on) / max(1, len(entries) - 1)) if beats else None, "too_short": short}
 
 
 def auto_finish(entries: List[Dict[str, Any]], moods: Dict[str, str]) -> None:
@@ -758,8 +991,9 @@ class StoryPlanner:
         ref_pacing = self.analyze_reference_video_pace(ref_video_path)
         has_ref = ref_pacing.get("has_ref", False)
 
-        if directives.get("target_duration"):
-            target_duration = directives["target_duration"]
+        asked = asked_seconds(instructions, "teaser")
+        if asked:
+            target_duration = asked
         if directives.get("is_vertical") or ref_pacing.get("is_vertical"):
             is_vertical = True
 
@@ -1064,8 +1298,9 @@ class StoryPlanner:
         directives = parse_prompt_directives(instructions)
         if not ref_video_path and directives.get("ref_video"):
             ref_video_path = directives["ref_video"]
-        if directives.get("target_duration"):
-            target_duration = directives["target_duration"]
+        asked = asked_seconds(instructions, "highlight")
+        if asked:
+            target_duration = asked
 
         pace_factor = directives.get("pace_factor", 1.0)
         priorities = directives.get("priorities", [])
@@ -1307,8 +1542,9 @@ class StoryPlanner:
         Every cut carries "reframe" = where the main face is (fractions of the source frame), so the 9:16
         crop can keep the faces in frame."""
         directives = parse_prompt_directives(instructions)
-        if directives.get("target_duration"):
-            target_duration = min(90.0, float(directives["target_duration"]))
+        asked = asked_seconds(instructions, "reel")
+        if asked:
+            target_duration = min(90.0, asked)
         ref = self.analyze_reference_video_pace(ref_video_path or directives.get("ref_video"))
         plan = normalise_plan(edit_plan, "reel", float(target_duration))
         entries, total = assemble_story(analyzed_clips, plan, float(target_duration), beat_times, directives,
@@ -1334,8 +1570,9 @@ class StoryPlanner:
         """Same-Day Edit, 2-3 min, for showing at the reception: the whole day in story order with quick cuts.
         Pairs with the light analysis mode (fewer frames sampled) so it is ready fast."""
         directives = parse_prompt_directives(instructions)
-        if directives.get("target_duration"):
-            target_duration = float(directives["target_duration"])
+        asked = asked_seconds(instructions, "same_day")
+        if asked:
+            target_duration = asked
         ref = self.analyze_reference_video_pace(ref_video_path or directives.get("ref_video"))
         plan = normalise_plan(edit_plan, "same_day", float(target_duration))
         entries, total = assemble_story(analyzed_clips, plan, float(target_duration), beat_times, directives,

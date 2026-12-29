@@ -1078,7 +1078,7 @@ def enrich_wedding_fields(result: Dict[str, Any], motion: Optional[List[Any]] = 
 def label_moments(analyzed: List[Dict[str, Any]], gap_minutes: float = 25.0) -> int:
     """Clips shot close together belong to the same event. Unknown or weak (visual-only) moments take
     the event's most common confident moment. Returns how many clips were relabelled."""
-    timed = [c for c in analyzed if c.get("abs_start") or c.get("rec_start")]
+    timed = [c for c in analyzed if (c.get("abs_start") or c.get("rec_start")) and c.get("clock_ok") is not False]
     timed.sort(key=lambda c: float(c.get("abs_start") or c.get("rec_start") or 0))
     events: List[List[Dict[str, Any]]] = []
     last = None

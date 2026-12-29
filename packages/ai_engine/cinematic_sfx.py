@@ -199,7 +199,7 @@ def synthesize_cue(kind: str, seed: int = 42, sr: int = SAMPLE_RATE) -> Tuple[np
         n = int(round(dur * sr))
         t = np.linspace(0.0, dur, n, dtype=np.float32)
         air = _swept_noise(dur, 120.0, 950.0, 140.0, peak_pos=0.45, pan_start=-0.3, pan_end=0.3, seed=seed, sr=sr)
-        env = np.sin(math.pi * (t / dur)) ** 1.5
+        env = np.clip(np.sin(math.pi * (t / dur)), 0.0, None) ** 1.5
         warm = (
             0.55 * np.sin(2.0 * math.pi * 220.0 * t)
             + 0.30 * np.sin(2.0 * math.pi * 329.63 * t)

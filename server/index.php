@@ -216,7 +216,7 @@ function migrate(PDO $pdo): void
             $seed = $pdo->prepare('INSERT INTO plans (name, kind, credits, unlimited, price_inr, mrp_inr, validity_days, badge, active, sort) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)');
             foreach ([
                 ['AI Editing · Monthly', 'local', 0, 0, 399, 0, 30, '', 1],
-                ['AI Editing · Yearly', 'local', 0, 0, 2499, 4788, 365, 'Best value', 2],
+                ['AI Editing · Yearly', 'local', 0, 0, 2999, 4788, 365, 'Best value', 2],
                 ['Smart AI · 5 Weddings', 'ai', 5, 0, 999, 0, 365, '', 3],
                 ['Smart AI · 11 Weddings', 'ai', 11, 0, 1999, 2200, 365, 'Most popular', 4],
                 ['Smart AI · 30 Weddings', 'ai', 30, 0, 4999, 6000, 365, 'Best value', 5],
@@ -227,6 +227,29 @@ function migrate(PDO $pdo): void
             }
         }
         $pdo->exec("INSERT INTO settings (key, value) VALUES ('pricing_version', '2') ON CONFLICT(key) DO UPDATE SET value = '2'");
+    }
+
+    // One plan (AI Editing, everything included): Smart AI packs are no longer sold, because Smart AI now runs on the
+    // customer's own AI account. Runs once; the admin can switch a pack on again. Licenses already bought keep
+    // their credits and validity.
+    if (get_setting($pdo, 'single_plan') !== '1') {
+        $pdo->exec("UPDATE plans SET active = 0 WHERE kind = 'ai' AND price_inr > 0");
+        $pdo->exec("INSERT INTO settings (key, value) VALUES ('single_plan', '1') ON CONFLICT(key) DO UPDATE SET value = '1'");
+    }
+
+    // GST: every order keeps the plan price, the tax and the buyer's GSTIN next to the total that was charged
+    $ocols = array_column($pdo->query('PRAGMA table_info(orders)')->fetchAll(), 'name');
+    foreach (['base_paise' => 'INTEGER', 'gst_paise' => 'INTEGER DEFAULT 0', 'gst_percent' => 'REAL DEFAULT 0',
+              'customer_gstin' => "TEXT DEFAULT ''", 'business_name' => "TEXT DEFAULT ''"] as $col => $type) {
+        if (!in_array($col, $ocols, true)) {
+            $pdo->exec("ALTER TABLE orders ADD COLUMN $col $type");
+        }
+    }
+
+    // Yearly plan: 2,499 -> 2,999 + GST. Once, and only while the price is still the old default.
+    if (get_setting($pdo, 'yearly_2999') !== '1') {
+        $pdo->exec("UPDATE plans SET price_inr = 2999 WHERE kind = 'local' AND price_inr = 2499 AND validity_days >= 300");
+        $pdo->exec("INSERT INTO settings (key, value) VALUES ('yearly_2999', '1') ON CONFLICT(key) DO UPDATE SET value = '1'");
     }
 
     // Free trial records used to be issued as 'local' (= the paid AI Editing plan, unlimited projects)
@@ -723,6 +746,35 @@ function razorpay_creds(PDO $pdo): array
     return [get_setting($pdo, 'razorpay_key_id'), get_setting($pdo, 'razorpay_key_secret')];
 }
 
+/** A GSTIN is 15 characters: state code, PAN, entity, Z and a check character that catches typing mistakes. */
+function valid_gstin(string $g): bool
+{
+    if (!preg_match('/^[0-3][0-9][A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/', $g)) {
+        return false;
+    }
+    $chars = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+    $sum = 0;
+    for ($i = 0; $i < 14; $i++) {
+        $v = strpos($chars, $g[$i]) * ($i % 2 ? 2 : 1);
+        $sum += intdiv($v, 36) + $v % 36;
+    }
+    return $chars[(36 - $sum % 36) % 36] === $g[14];
+}
+
+/** GST rate added to plan prices. 0 until the seller's own GSTIN is saved: only a registered seller may collect GST. */
+function gst_percent(PDO $pdo): float
+{
+    return get_setting($pdo, 'seller_gstin') === '' ? 0.0 : (float)get_setting($pdo, 'gst_percent', '18');
+}
+
+/** Plan price in rupees -> [price, GST, total], all in paise. */
+function price_with_gst(PDO $pdo, int $priceInr): array
+{
+    $base = $priceInr * 100;
+    $gst = (int)round($base * gst_percent($pdo) / 100);
+    return [$base, $gst, $base + $gst];
+}
+
 /** Marks an order paid and issues its license exactly once. Returns the license key. */
 function fulfill_order(PDO $pdo, array $order, string $paymentId): string
 {
@@ -755,12 +807,25 @@ function fulfill_order(PDO $pdo, array $order, string $paymentId): string
         @mail(
             $order['email'],
             APP_NAME . ' - Your license key',
-            "Thank you for your purchase!\n\nPlan: {$p['name']}\nLicense key: $key\n\n" .
-            "Open AI Video Flow -> Settings -> License, paste the key and press Activate.\n",
+            "Thank you for your purchase!\n\nPlan: {$p['name']}\n" . order_amount_text($pdo, $order) . "License key: $key\n\n" .
+            "Open AI Video Flow, go to Plan, paste the key and press Activate.\n",
             'From: no-reply@' . ($_SERVER['HTTP_HOST'] ?? 'localhost')
         );
     }
     return $key;
+}
+
+/** Price, GST and total of an order, for the license email. */
+function order_amount_text(PDO $pdo, array $order): string
+{
+    $rs = fn($paise) => 'Rs ' . number_format((int)$paise / 100, 2);
+    if (empty($order['gst_paise'])) {
+        return 'Amount paid: ' . $rs($order['amount_paise']) . "\n";
+    }
+    $pct = rtrim(rtrim(number_format((float)$order['gst_percent'], 2), '0'), '.');
+    return 'Price: ' . $rs($order['base_paise']) . "\nGST $pct%: " . $rs($order['gst_paise']) . "\nTotal paid: " . $rs($order['amount_paise']) . "\n" .
+        'Seller GSTIN: ' . get_setting($pdo, 'seller_gstin') . "\n" .
+        ($order['customer_gstin'] ? "Your GSTIN: {$order['customer_gstin']}" . ($order['business_name'] ? " ({$order['business_name']})" : '') . "\n" : '');
 }
 
 function capture_if_needed(PDO $pdo, string $paymentId, int $amount): bool
@@ -933,6 +998,7 @@ if (str_starts_with($PATH, '/api/v1/')) {
     if ($PATH === '/api/v1/plans' && $METHOD === 'GET') {
         $rows = $pdo->query('SELECT id, name, kind, credits, unlimited, price_inr, mrp_inr, validity_days, badge FROM plans WHERE active = 1 AND price_inr > 0 ORDER BY sort, id')->fetchAll();
         json_out(['success' => true, 'plans' => $rows, 'payments_enabled' => get_setting($pdo, 'payments_enabled') === '1',
+            'gst_percent' => gst_percent($pdo), 'seller_gstin' => get_setting($pdo, 'seller_gstin'),
             'free_daily_projects' => (int)get_setting($pdo, 'free_daily_projects', '2'),
             'buy_url' => WEBSITE_BUY_URL]);
     }
@@ -1272,25 +1338,35 @@ if (str_starts_with($PATH, '/api/v1/')) {
         if ($name === '' || !filter_var($email, FILTER_VALIDATE_EMAIL) || strlen($phone) < 10) {
             json_out(['success' => false, 'error' => 'Please enter your name, a valid email and phone number.'], 400);
         }
+        $gstin = strtoupper(preg_replace('/\s+/', '', (string)($b['gstin'] ?? '')));
+        $business = trim(substr((string)($b['business_name'] ?? ''), 0, 120));
+        if ($gstin !== '' && !valid_gstin($gstin)) {
+            json_out(['success' => false, 'field' => 'gstin', 'error' => 'This GST number is not correct. Please check all 15 characters, or leave it empty.'], 400);
+        }
         $plan = $pdo->prepare('SELECT * FROM plans WHERE id = ? AND active = 1 AND price_inr > 0');
         $plan->execute([(int)($b['plan_id'] ?? 0)]);
         $p = $plan->fetch();
         if (!$p) {
             json_out(['success' => false, 'error' => 'Please choose a plan.'], 400);
         }
-        $amount = (int)$p['price_inr'] * 100;
+        [$base, $gst, $amount] = price_with_gst($pdo, (int)$p['price_inr']);
+        // The page says which total it showed. If the price changed meanwhile, never charge a different amount silently.
+        if (isset($b['total_paise']) && (int)$b['total_paise'] !== $amount) {
+            json_out(['success' => false, 'error' => 'The price has changed. Please reload this page and try again.'], 409);
+        }
         [$keyId, $secret] = razorpay_creds($pdo);
         $receipt = 'avf_' . bin2hex(random_bytes(6));
         [$st, $resp] = http_request('POST', RAZORPAY_API . '/orders', ['Content-Type: application/json'],
-            json_encode(['amount' => $amount, 'currency' => 'INR', 'receipt' => $receipt, 'notes' => ['plan' => $p['name'], 'email' => $email]]),
+            json_encode(['amount' => $amount, 'currency' => 'INR', 'receipt' => $receipt, 'notes' => array_filter(['plan' => $p['name'], 'email' => $email, 'gstin' => $gstin])]),
             30, "$keyId:$secret");
         $order = json_decode($resp, true) ?: [];
         if ($st !== 200 || empty($order['id'])) {
             json_out(['success' => false, 'error' => 'Payment gateway error. Please try again later.'], 502);
         }
-        $pdo->prepare('INSERT INTO orders (rzp_order_id, plan_id, amount_paise, name, email, phone, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
-            ->execute([$order['id'], $p['id'], $amount, $name, $email, $phone, 'created', time()]);
+        $pdo->prepare('INSERT INTO orders (rzp_order_id, plan_id, amount_paise, base_paise, gst_paise, gst_percent, customer_gstin, business_name, name, email, phone, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+            ->execute([$order['id'], $p['id'], $amount, $base, $gst, gst_percent($pdo), $gstin, $business, $name, $email, $phone, 'created', time()]);
         json_out(['success' => true, 'key_id' => $keyId, 'order_id' => $order['id'], 'amount' => $amount, 'plan' => $p['name'],
+            'base' => $base, 'gst' => $gst,
             'name' => $name, 'email' => $email, 'phone' => $phone]);
     }
 
@@ -1517,6 +1593,8 @@ if (str_starts_with($PATH, '/api/admin/')) {
                 'razorpay_key_id' => get_setting($pdo, 'razorpay_key_id'),
                 'razorpay_key_secret' => mask_secret(get_setting($pdo, 'razorpay_key_secret')),
                 'razorpay_webhook_secret' => mask_secret(get_setting($pdo, 'razorpay_webhook_secret')),
+                'seller_gstin' => get_setting($pdo, 'seller_gstin'),
+                'gst_percent' => (float)get_setting($pdo, 'gst_percent', '18'),
                 'webhook_url' => "https://$host" . $GLOBALS['BASE'] . '/api/v1/pay/webhook',
                 'buy_url' => WEBSITE_BUY_URL,
                 'download_url' => "https://$host" . $GLOBALS['BASE'] . '/download',
@@ -1541,6 +1619,12 @@ if (str_starts_with($PATH, '/api/admin/')) {
             ]);
 
         case 'POST /settings/payment':
+            $own = strtoupper(preg_replace('/\s+/', '', (string)($b['seller_gstin'] ?? get_setting($pdo, 'seller_gstin'))));
+            if ($own !== '' && !valid_gstin($own)) {
+                json_out(['success' => false, 'error' => 'Your GSTIN is not correct. Please check all 15 characters.'], 400);
+            }
+            set_setting($pdo, 'seller_gstin', $own);
+            set_setting($pdo, 'gst_percent', (string)max(0, min(28, (float)($b['gst_percent'] ?? get_setting($pdo, 'gst_percent', '18')))));
             set_setting($pdo, 'payments_enabled', empty($b['payments_enabled']) ? '0' : '1');
             set_setting($pdo, 'razorpay_key_id', trim((string)($b['razorpay_key_id'] ?? '')));
             foreach (['razorpay_key_secret', 'razorpay_webhook_secret'] as $k) {
@@ -1747,176 +1831,9 @@ if ($PATH === '/download' || str_starts_with($PATH, '/download/')) {
 // ---------------------------------------------------------------------------
 // Public buy page
 // ---------------------------------------------------------------------------
-if ($PATH === '/buy') {
+if ($PATH === '/buy' || $PATH === '/buy-legacy') {
     // Old links (website, app, emails) go to the website's buy page, keeping ?plan=
     header('Location: ' . WEBSITE_BUY_URL . (($_GET['plan'] ?? '') !== '' ? '?plan=' . (int)$_GET['plan'] : ''), true, 302);
-    exit;
-}
-
-if ($PATH === '/buy-legacy') {
-    $plans = $pdo->query('SELECT * FROM plans WHERE active = 1 AND price_inr > 0 ORDER BY sort, id')->fetchAll();
-    $enabled = get_setting($pdo, 'payments_enabled') === '1';
-    header("Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline' https://checkout.razorpay.com; frame-src https://api.razorpay.com https://checkout.razorpay.com; connect-src 'self' https://lumberjack.razorpay.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: https:");
-    ?>
-<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Buy AI Video Flow</title>
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
-<style>
-  :root { --bg:#0b0d12; --card:#12151d; --line:#232837; --text:#eef0f5; --muted:#8b93a7; --gold:#e8b95f; --accent:#7c5cff; }
-  * { box-sizing: border-box; }
-  body { margin:0; background:var(--bg); color:var(--text); font-family:Inter, system-ui, sans-serif; }
-  .wrap { max-width:1040px; margin:0 auto; padding:48px 16px 64px; }
-  h1 { font-size:32px; margin:0 0 8px; letter-spacing:-0.02em; }
-  .sub { color:var(--muted); margin:0 0 32px; }
-  .switch { display:inline-flex; gap:4px; padding:4px; background:#0b0d12; border:1px solid var(--line); border-radius:12px; margin:8px 0 18px; }
-  .switch button { background:none; color:var(--muted); padding:10px 22px; border-radius:9px; font-weight:700; }
-  .switch button.on { background:var(--card); color:var(--gold); box-shadow:0 0 0 1px var(--gold); }
-  .group-sub { color:var(--muted); margin:0 0 14px; font-size:14px; }
-  .plans { display:grid; grid-template-columns:repeat(auto-fit, minmax(220px, 1fr)); gap:16px; }
-  .plan { position:relative; background:var(--card); border:1px solid var(--line); border-radius:14px; padding:22px; cursor:pointer; transition:border-color .15s; }
-  .plan:hover { border-color:#3a4256; }
-  .plan.sel { border-color:var(--gold); box-shadow:0 0 0 1px var(--gold); }
-  .plan h3 { margin:0 0 6px; font-size:16px; }
-  .badge { position:absolute; top:-10px; right:14px; background:var(--gold); color:#111; font-size:11px; font-weight:700; padding:2px 10px; border-radius:999px; }
-  .price { font-size:30px; font-weight:700; margin:8px 0 0; letter-spacing:-.02em; }
-  .price s { font-size:15px; color:var(--muted); font-weight:500; margin-left:6px; }
-  .unit { color:var(--gold); font-size:13px; font-weight:600; min-height:20px; }
-  .meta { color:var(--muted); font-size:13px; }
-  .feat { list-style:none; padding:0; margin:14px 0 0; display:grid; gap:6px; font-size:13px; color:#c8cdd8; }
-  .feat li::before { content:'✓  '; color:#22c55e; font-weight:700; }
-  form { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:24px; margin-top:24px; display:grid; gap:12px; grid-template-columns:repeat(auto-fit, minmax(200px, 1fr)); align-items:end; }
-  label { font-size:12px; color:var(--muted); display:block; margin-bottom:6px; }
-  input { width:100%; background:#0b0d12; border:1px solid var(--line); color:var(--text); padding:11px 12px; border-radius:8px; font:inherit; }
-  button { background:var(--gold); color:#111; border:0; padding:12px 18px; border-radius:8px; font-weight:700; font:inherit; cursor:pointer; }
-  .note { margin-top:20px; padding:16px; border-radius:10px; border:1px solid var(--line); background:var(--card); }
-  .key { font-family:ui-monospace, Menlo, monospace; font-size:20px; color:var(--gold); word-break:break-all; }
-</style>
-</head>
-<body>
-<div class="wrap">
-  <h1><?= h(APP_NAME) ?> plans</h1>
-  <p class="sub">Pick a plan, pay with UPI, card or net banking. Your license key appears right here and is emailed to you.</p>
-  <?php if (!$enabled || !$plans): ?>
-    <div class="note">Online payment is not available right now. Please contact us on WhatsApp to buy a license.</div>
-  <?php else: ?>
-    <?php
-      $groups = [
-          'local' => ['AI Editing', 'Automatic trimming, beat sync and silence cutting with no daily limit. The free app allows 1 project per day.'],
-          'ai' => ['Smart AI Editing', 'Smart AI picks your best wedding moments and edits on command. Unlimited AI Editing included.'],
-      ];
-      $first = true;
-      $wanted = (int)($_GET['plan'] ?? 0);
-      $wantedKind = 'local';
-      foreach ($plans as $p) { if ((int)$p['id'] === $wanted) { $wantedKind = $p['kind'] ?: 'ai'; } }
-    ?>
-      <div class="switch">
-        <?php foreach ($groups as $kind => [$title]): ?>
-          <button type="button" data-g="<?= h($kind) ?>" class="<?= $kind === $wantedKind ? 'on' : '' ?>"><?= h($title) ?></button>
-        <?php endforeach; ?>
-      </div>
-    <?php
-      foreach ($groups as $kind => [$title, $sub]):
-          $items = array_values(array_filter($plans, fn($p) => ($p['kind'] ?: 'ai') === $kind));
-          if (!$items) { continue; }
-    ?>
-      <div class="grp" data-g="<?= h($kind) ?>"<?= $kind === $wantedKind ? '' : ' hidden' ?>>
-      <p class="group-sub"><?= h($sub) ?></p>
-      <div class="plans">
-        <?php foreach ($items as $p):
-            $price = (int)$p['price_inr'];
-            $mrp = (int)$p['mrp_inr'];
-            if ($kind === 'local') {
-                $unit = (int)$p['validity_days'] >= 300 ? '₹' . number_format($price / 12, 0) . ' / month, billed yearly' : 'per month';
-                $what = ['No daily limit — unlimited projects', 'All workflows & editors', (int)$p['validity_days'] . ' days · 1 computer'];
-            } elseif ((int)$p['unlimited']) {
-                $unit = 'Unlimited Smart AI weddings';
-                $what = ['Unlimited Smart AI shot review', 'AI music & voiceover', 'Smart AI Assistant', 'Unlimited editing · 1 year'];
-            } else {
-                $unit = '₹' . number_format($price / max(1, (int)$p['credits'])) . ' per wedding';
-                $what = [(int)$p['credits'] . ' Smart AI weddings', 'AI music & voiceover', 'Smart AI Assistant', 'Unlimited editing · ' . (int)$p['validity_days'] . ' days'];
-            }
-            $save = $mrp > $price ? round(100 - $price * 100 / $mrp) : 0;
-        ?>
-          <div class="plan<?= $first ? ' sel' : '' ?>" data-id="<?= (int)$p['id'] ?>">
-            <?php if ($p['badge'] || $save): ?><span class="badge"><?= h($p['badge'] ?: "Save $save%") ?></span><?php endif; ?>
-            <h3><?= h($p['name']) ?></h3>
-            <div class="price">₹<?= number_format($price) ?><?php if ($mrp > $price): ?><s>₹<?= number_format($mrp) ?></s><?php endif; ?></div>
-            <div class="unit"><?= h($unit) ?><?= $save && $p['badge'] ? ' · save ' . $save . '%' : '' ?></div>
-            <ul class="feat"><?php foreach ($what as $w): ?><li><?= h($w) ?></li><?php endforeach; ?></ul>
-          </div>
-        <?php $first = false; endforeach; ?>
-      </div>
-      </div>
-    <?php endforeach; ?>
-    <form id="buy">
-      <div><label>Full name</label><input name="name" required maxlength="80"></div>
-      <div><label>Email</label><input name="email" type="email" required maxlength="120"></div>
-      <div><label>Phone</label><input name="phone" required maxlength="16"></div>
-      <div><button type="submit">Pay securely</button></div>
-    </form>
-    <div class="note" id="result" hidden></div>
-  <?php endif; ?>
-</div>
-<?php if ($enabled && $plans): ?>
-<script src="https://checkout.razorpay.com/v1/checkout.js"></script>
-<script>
-  const BASE = <?= json_encode($BASE) ?>;
-  let planId = <?= (int)$plans[0]['id'] ?>;
-  const wanted = Number(new URLSearchParams(location.search).get('plan'));
-  document.querySelectorAll('.plan').forEach((el) => {
-    if (Number(el.dataset.id) === wanted) {
-      document.querySelectorAll('.plan').forEach((p) => p.classList.remove('sel'));
-      el.classList.add('sel');
-      planId = wanted;
-    }
-  });
-  document.querySelectorAll('.switch button').forEach((b) => b.addEventListener('click', () => {
-    document.querySelectorAll('.switch button').forEach((x) => x.classList.toggle('on', x === b));
-    document.querySelectorAll('.grp').forEach((g) => g.hidden = g.dataset.g !== b.dataset.g);
-    const firstPlan = document.querySelector('.grp:not([hidden]) .plan');
-    if (firstPlan) firstPlan.click();
-  }));
-  document.querySelectorAll('.plan').forEach((el) => el.addEventListener('click', () => {
-    document.querySelectorAll('.plan').forEach((p) => p.classList.remove('sel'));
-    el.classList.add('sel');
-    planId = Number(el.dataset.id);
-  }));
-  const result = document.getElementById('result');
-  function show(html) { result.hidden = false; result.innerHTML = html; }
-  function esc(s) { const d = document.createElement('div'); d.textContent = s; return d.innerHTML; }
-  document.getElementById('buy').addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const f = new FormData(e.target);
-    const res = await fetch(BASE + '/api/v1/pay/order', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ plan_id: planId, name: f.get('name'), email: f.get('email'), phone: f.get('phone') }) });
-    const order = await res.json();
-    if (!order.success) return show(esc(order.error || 'Something went wrong.'));
-    new Razorpay({
-      key: order.key_id, order_id: order.order_id, amount: order.amount, currency: 'INR',
-      name: 'AI Video Flow', description: order.plan,
-      prefill: { name: order.name, email: order.email, contact: order.phone },
-      theme: { color: '#e8b95f' },
-      handler: async (resp) => {
-        show('Verifying payment…');
-        const v = await (await fetch(BASE + '/api/v1/pay/verify', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(resp) })).json();
-        if (v.success) {
-          show('<div>Payment successful! Your license key:</div><p class="key">' + esc(v.license_key) +
-               '</p><div class="meta">Open AI Video Flow → Settings → License, paste this key and press Activate. Keep it safe.</div>');
-        } else {
-          show(esc(v.error || 'Verification failed. Contact support with your payment id: ' + resp.razorpay_payment_id));
-        }
-      },
-    }).open();
-  });
-</script>
-<?php endif; ?>
-</body>
-</html>
-<?php
     exit;
 }
 
@@ -2349,8 +2266,8 @@ const views = {
     const d = await api('/orders');
     main.innerHTML = `<div class="head"><h2>Orders</h2></div><div class="card"><div class="tablewrap"><table>
       <thead><tr><th>Date</th><th>Customer</th><th>Plan</th><th>Amount</th><th>Status</th><th>Payment</th><th>License</th></tr></thead><tbody>
-      ${(d.orders || []).map((o) => `<tr><td>${date(o.created_at)}</td><td>${esc(o.name)}<div class="muted">${esc(o.email)} · ${esc(o.phone)}</div></td>
-        <td>${esc(o.plan_name)}</td><td>${inr(o.amount_paise / 100)}</td>
+      ${(d.orders || []).map((o) => `<tr><td>${date(o.created_at)}</td><td>${esc(o.name)}<div class="muted">${esc(o.email)} · ${esc(o.phone)}</div>${o.customer_gstin ? `<div class="muted mono">GSTIN ${esc(o.customer_gstin)}${o.business_name ? ' · ' + esc(o.business_name) : ''}</div>` : ''}</td>
+        <td>${esc(o.plan_name)}</td><td>${inr(o.amount_paise / 100)}${o.gst_paise > 0 ? `<div class="muted">${inr(o.base_paise / 100)} + GST ${inr(o.gst_paise / 100)}</div>` : ''}</td>
         <td><span class="pill ${o.status === 'paid' ? 'ok' : 'warn'}">${esc(o.status)}</span></td>
         <td class="mono">${esc(o.rzp_payment_id || '—')}</td><td>${o.license_key ? keyCell(o.license_key) : '—'}</td></tr>`).join('') || '<tr><td colspan="7" class="muted">No orders yet.</td></tr>'}
       </tbody></table></div></div>`;
@@ -2379,6 +2296,9 @@ const views = {
             <div class="field"><label>Key ID</label><input name="razorpay_key_id" value="${esc(s.razorpay_key_id)}" placeholder="rzp_live_…"></div>
             <div class="field"><label>Key secret ${s.razorpay_key_secret ? '· saved ' + esc(s.razorpay_key_secret) : ''}</label><input name="razorpay_key_secret" type="password" placeholder="Leave empty to keep the saved secret" autocomplete="new-password"></div>
             <div class="field"><label>Webhook secret ${s.razorpay_webhook_secret ? '· saved ' + esc(s.razorpay_webhook_secret) : ''}</label><input name="razorpay_webhook_secret" type="password" placeholder="Leave empty to keep the saved secret" autocomplete="new-password"></div>
+            <div class="field"><label>Your GSTIN</label><input name="seller_gstin" value="${esc(s.seller_gstin)}" maxlength="15" placeholder="15 characters" style="text-transform:uppercase"></div>
+            <div class="field"><label>GST %</label><input name="gst_percent" type="number" min="0" max="28" step="0.01" value="${esc(s.gst_percent)}"></div>
+            <p class="hint">${s.seller_gstin ? 'GST is added to every plan price on the buy page.' : '<b>GST is not being charged.</b> Save your GSTIN here and the buy page starts adding GST.'}</p>
             <p class="hint">In Razorpay Dashboard → Webhooks add <span class="mono">${esc(s.webhook_url)}</span> with events <b>payment.captured</b> and <b>order.paid</b>.</p>
             <p class="hint">Customer buy page: <a href="${esc(s.buy_url)}" target="_blank" rel="noopener" style="color:var(--gold)">${esc(s.buy_url)}</a></p>
             <button class="btn primary block">Save payment settings</button>

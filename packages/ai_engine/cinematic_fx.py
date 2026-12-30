@@ -14,13 +14,16 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
 import os
-import subprocess
+import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
+
+from packages.ai_engine import machine
 
 logger = logging.getLogger("ai_video_flow.cinematic_fx")
 
@@ -182,6 +185,36 @@ def _target_dims(aspect: str) -> Tuple[int, int]:
     return 1920, 1080
 
 
+def _source_size(path: str) -> Tuple[int, int]:
+    cap = cv2.VideoCapture(path)
+    try:
+        return int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 1920), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 1080)
+    finally:
+        cap.release()
+
+
+def _glow(w: int, h: int, look: str, sigma: float) -> str:
+    """A blurred copy of the picture for glows and leaks. The blur is so wide that a quarter-size copy looks the
+    same and costs a fraction of the time."""
+    return (f"scale={max(2, w // 8 * 2)}:{max(2, h // 8 * 2)},{look},gblur=sigma={sigma / 4:g},"
+            f"scale={w}:{h}:flags=bilinear")
+
+
+def _leak_commands(target_dur: float, fps: float) -> str:
+    """How strong the light leak is over time (at the start and the end of the cut), as ffmpeg commands. Only
+    changes are written: a command line has a length limit on Windows."""
+    tail = round(max(0.4, target_dur - 0.15), 2)
+    out, last = [], None
+    for n in range(int(math.ceil(target_dur * fps)) + 1):
+        t = n / fps
+        v = min(1.0, 0.42 * (math.exp(-((t - 0.18) / 0.34) ** 2) + 0.45 * math.exp(-((t - tail) / 0.28) ** 2)))
+        if last is None or abs(v - last) >= 0.002:
+            # half a frame early, so rounding never makes it one frame late
+            out.append(f"{max(0.0, t - 0.5 / fps):.3f} blend@leak all_opacity {v:.3f}")
+            last = v
+    return ";".join(out)
+
+
 def render_fx_subclip(
     source_path: str,
     in_seconds: float,
@@ -333,22 +366,19 @@ def render_fx_subclip(
         strength = "0.24" if fx_key == "dreamy_halation" else "0.18"
         filter_complex = (
             f"[0:v]{pre_chain},split=2[base][hi];"
-            f"[hi]eq=brightness=-0.12:contrast=1.35:saturation=1.25,gblur=sigma=18[glow];"
+            f"[hi]{_glow(w, h, 'eq=brightness=-0.12:contrast=1.35:saturation=1.25', 18)}[glow];"
             f"[base][glow]blend=all_mode=screen:all_opacity={strength}[vout]"
         )
     elif fx_key in ("golden_leak", "film_burn"):
         # Warm golden wedding light-leak / 35mm analog film burn bloom sweep at entry & exit
         r_gain = "0.24" if fx_key == "film_burn" else "0.17"
         g_gain = "0.09" if fx_key == "film_burn" else "0.11"
-        b_drop = "-0.06"
-        t_tail = f"{max(0.4, target_dur - 0.15):.2f}"
-        env = f"min(1\\,0.42*(exp(-pow((T-0.18)/0.34\\,2))+0.45*exp(-pow((T-{t_tail})/0.28\\,2))))"
-        # Screen blend modulated by time envelope `env`: A + (screen(A,B) - A) * env
-        screen_expr = f"A+((255-(255-A)*(255-B)/255)-A)*{env}"
+        warm = f"eq=brightness=0.12:saturation=1.45,colorbalance=rm={r_gain}:gm={g_gain}:bm=-0.06:rh={r_gain}:gh={g_gain}"
         filter_complex = (
             f"[0:v]{pre_chain},split=2[base][leak];"
-            f"[leak]eq=brightness=0.12:saturation=1.45,colorbalance=rm={r_gain}:gm={g_gain}:bm={b_drop}:rh={r_gain}:gh={g_gain},gblur=sigma=24[warm];"
-            f"[base][warm]blend=all_expr='{screen_expr}'[vout]"
+            f"[leak]{_glow(w, h, warm, 24)}[warm];"
+            f"[base]sendcmd=c='{_leak_commands(target_dur, fps_val)}'[timed];"
+            f"[timed][warm]blend@leak=all_mode=screen:all_opacity=0[vout]"
         )
     else:
         # Clean color-balanced / speed-ramped render
@@ -367,35 +397,35 @@ def render_fx_subclip(
     else:
         cmd += ["-an"]
 
-    cmd += [
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "17",
-        "-pix_fmt", "yuv420p", "-movflags", "+faststart",
-        "-t", f"{max(0.25, target_dur):.3f}",
-        out_mp4,
-    ]
-
+    out_w, out_h = _source_size(source_path) if keep_src else (w, h)
+    limit = machine.render_timeout(target_dur, out_w, out_h)
+    tmp_mp4 = f"{out_mp4[:-4]}.{uuid.uuid4().hex[:8]}.part.mp4"      # a stopped render never looks like a finished one
     try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=120,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        if proc.returncode != 0 or not os.path.isfile(out_mp4) or os.path.getsize(out_mp4) < MIN_RENDER_BYTES:
-            logger.warning(f"FX render ({fx_key}) fallback for {os.path.basename(source_path)}: {proc.stderr[:240]}")
-            return None
-        return {
-            "file_path": out_mp4,
-            "in_seconds": 0.0,
-            "out_seconds": round(target_dur, 3),
-            "duration": round(target_dur, 3),
-            "fps": fps_val,
-            "cached": False,
-        }
-    except Exception as e:
-        logger.warning(f"FX render ({fx_key}) error: {e}")
+        for name, enc in machine.encoders(out_w, out_h, fps_val):
+            try:
+                code, said = machine.run_ffmpeg(
+                    cmd + enc + ["-movflags", "+faststart", "-t", f"{max(0.25, target_dur):.3f}", tmp_mp4], limit)
+                if code == 0 and os.path.isfile(tmp_mp4) and os.path.getsize(tmp_mp4) >= MIN_RENDER_BYTES:
+                    os.replace(tmp_mp4, out_mp4)
+                    return {
+                        "file_path": out_mp4,
+                        "in_seconds": 0.0,
+                        "out_seconds": round(target_dur, 3),
+                        "duration": round(target_dur, 3),
+                        "fps": fps_val,
+                        "cached": False,
+                    }
+            except Exception as e:
+                said = str(e)
+            if name == "hardware":
+                machine.hardware_failed()
+            logger.warning(f"FX render ({fx_key}, {name}) failed for {os.path.basename(source_path)}: {said[:240]}")
         return None
+    finally:
+        try:
+            os.remove(tmp_mp4)
+        except OSError:
+            pass
 
 
 def render_timeline_fx_batch(
@@ -406,12 +436,14 @@ def render_timeline_fx_batch(
     fps: float = 25.0,
     beat_times: Optional[List[float]] = None,
     render_all_color_balance: bool = False,
-    max_workers: int = 3,
+    max_workers: int = 0,
     keep_source_size: bool = False,
+    on_progress: Optional[Callable[[int, int], None]] = None,
 ) -> int:
     """Renders FX-styled (and optionally color-balanced) cuts in parallel, updating each entry
     in-place to point to its rendered subclip while preserving `source_file_path` metadata.
-    Returns count of entries enhanced."""
+    Returns count of entries enhanced. max_workers 0: as many as suit this computer. `on_progress(done, total)` is
+    called after every cut and may raise to stop: the cuts still waiting are then not made."""
     beats = [float(b) for b in (beat_times or [])]
     tasks: List[Tuple[int, Dict[str, Any], List[float]]] = []
 
@@ -433,7 +465,12 @@ def render_timeline_fx_batch(
         return 0
 
     rendered = 0
-    with ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(tasks)))) as pool:
+    if not max_workers:
+        biggest = max((w * h for w, h in {_source_size(str(e.get("file_path") or "")) for _, e, _ in tasks}), default=0) \
+            if keep_source_size else 0
+        max_workers = machine.render_workers(biggest or 1920 * 1080)
+    pool = ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(tasks))))
+    try:
         fut_map = {
             pool.submit(
                 render_fx_subclip,
@@ -453,7 +490,7 @@ def render_timeline_fx_batch(
             ): (idx, e)
             for idx, e, rel_beats in tasks
         }
-        for fut in as_completed(fut_map):
+        for n, fut in enumerate(as_completed(fut_map), 1):
             idx, e = fut_map[fut]
             try:
                 res = fut.result()
@@ -474,7 +511,11 @@ def render_timeline_fx_batch(
                     e["fx_rendered"] = True
                     rendered += 1
             except Exception as exc:
-                logger.debug(f"Parallel FX render skipped for cut {idx}: {exc}")
+                logger.warning(f"Parallel FX render skipped for cut {idx}: {exc}")
+            if on_progress:
+                on_progress(n, len(tasks))
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
 
     # Recalculate contiguous timeline_start / timeline_end after any speed-ramp duration shift
     if rendered:

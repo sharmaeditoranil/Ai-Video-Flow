@@ -17,6 +17,8 @@ from typing import Any, Dict, List, Tuple
 import cv2
 import numpy as np
 
+from packages.ai_engine import machine
+
 logger = logging.getLogger("ShotPrep")
 
 SAME_SETUP = 15.0            # average colour / brightness difference (0..255) of two small pictures
@@ -151,7 +153,7 @@ def prepare(clips: List[Dict[str, Any]], cache_dir: str) -> Tuple[List[Dict[str,
             logger.info(f"{c.get('file_path')}: {e}")
             return {"look": [], "cuts": 0}
 
-    with ThreadPoolExecutor(3) as pool:
+    with ThreadPoolExecutor(machine.render_workers()) as pool:
         facts = list(pool.map(safe, clips))
     edits = [c for c, f in zip(clips, facts) if f["cuts"] >= 4]
     if len(edits) * 2 >= len(clips):                       # the folder is made of edits: that is what the editor wants to use

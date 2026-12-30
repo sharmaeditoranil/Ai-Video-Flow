@@ -204,9 +204,10 @@ def _duck_expression(regions: List[Dict[str, Any]]) -> str:
 
 def render_plan(plan: Dict[str, Any], out_path: str, work_dir: str, clips: Optional[List[Dict[str, Any]]] = None,
                 quality: str = "final", on_progress: Optional[Callable[[int, str], None]] = None,
-                max_workers: int = 3, lut_path: Optional[str] = None) -> Dict[str, Any]:
+                max_workers: int = 0, lut_path: Optional[str] = None) -> Dict[str, Any]:
     """Renders `plan` to `out_path` (MP4, H.264 + AAC). `clips` = the analysed clips (for face framing and
     clip lengths). Returns {"path", "duration", "width", "height", "fps", "cuts", "transitions", "audio"}."""
+    from packages.ai_engine import machine
     from packages.ai_engine.fcp_xml import media_info
     if plan.get("tracks") and plan.get("film_clips"):      # several cameras of one talk: the film with switched angles
         plan = {**plan, "tracks": None, "clips": plan["film_clips"]}
@@ -308,13 +309,13 @@ def render_plan(plan: Dict[str, Any], out_path: str, work_dir: str, clips: Optio
         out, cmd = job
         tmp = out + ".part.mp4"
         cmd = cmd[:-1] + [tmp]
-        _run(cmd, timeout=600)
+        _run(cmd, timeout=3600)       # one long 4K cut on a slow laptop
         os.replace(tmp, out)
         done[0] += 1
         say(5 + int(70 * done[0] / max(1, len(todo))), f"Rendering cuts {done[0]}/{len(todo)}")
 
     if todo:
-        with ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(todo)))) as pool:
+        with ThreadPoolExecutor(max_workers=max(1, min(max_workers or machine.render_workers(w * h), len(todo)))) as pool:
             try:
                 for fut in [pool.submit(work, j) for j in todo]:
                     fut.result()

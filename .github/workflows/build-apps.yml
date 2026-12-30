@@ -54,7 +54,7 @@ jobs:
         run: |
           set -o pipefail
           python -m pip install -q pytest
-          python -m pytest -q tests/test_ai_chat.py tests/test_own_ai.py tests/test_final_render.py tests/test_run_code.py 2>&1 | tee tests.log \
+          python -m pytest -q tests/test_ai_chat.py tests/test_own_ai.py tests/test_final_render.py tests/test_run_code.py tests/test_fast_send.py tests/test_timeline_math.py 2>&1 | tee tests.log \
             || { echo "::warning title=Windows tests::$(grep -E '^(FAILED|ERROR|E  )|passed|failed' tests.log | tail -30 | tr '\n' '|')"; exit 1; }
           echo "::notice title=Windows tests::$(tail -1 tests.log)"
       - name: Inno Setup installer

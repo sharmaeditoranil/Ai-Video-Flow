@@ -54,7 +54,7 @@ PSD_EXTS = {".psd", ".psb"}
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp", ".webp", ".svg"} | PSD_EXTS
 STILL_EXTS = IMAGE_EXTS
 OUTPUT_DIR = os.path.join(os.path.expanduser("~"), "AI-Video-Flow-Output")
-APP_VERSION = "1.1.29"  # launcher only reuses an already-running server with the same version
+APP_VERSION = "1.1.30"  # launcher only reuses an already-running server with the same version
 
 SESSION_TOKEN = os.environ.get("AVF_SESSION_TOKEN", "")
 ALLOWED_HOSTS: set = set()
@@ -385,6 +385,41 @@ def _stoppable(job_id: str, fn: Callable[..., Any], *args: Any) -> Any:
     return box.get("value")
 
 
+def _look_ahead(fn: Callable[[str], Any], items: List[str]) -> Callable[[int], Any]:
+    """get(i) = fn(items[i]). On a strong computer the next clip is already being worked on meanwhile; the order
+    of the results stays the same, and nothing further is started when nobody asks any more (Stop)."""
+    from packages.ai_engine import machine
+    ahead = machine.analysis_workers() - 1
+    if ahead < 1:
+        return lambda i: fn(items[i])
+    boxes: Dict[int, Tuple[threading.Thread, Dict[str, Any]]] = {}
+
+    def start(i: int) -> None:
+        if i in boxes or i >= len(items):
+            return
+        box: Dict[str, Any] = {}
+
+        def run() -> None:
+            try:
+                box["value"] = fn(items[i])
+            except Exception as e:
+                box["error"] = e
+        t = threading.Thread(target=run, daemon=True)
+        boxes[i] = (t, box)
+        t.start()
+
+    def get(i: int) -> Any:
+        for k in range(i, i + ahead + 1):
+            start(k)
+        t, box = boxes[i]
+        t.join()
+        boxes[i] = (t, {})          # results can be large
+        if "error" in box:
+            raise box["error"]
+        return box["value"]
+    return get
+
+
 def stop_job(job_id: str) -> Dict[str, Any]:
     """Stop button: the AI program ends at once, everything else at its next step. Nothing already made is removed."""
     with JOBS_LOCK:
@@ -407,6 +442,39 @@ def _progress(job_id: str, pct: int) -> None:
     with JOBS_LOCK:
         if job_id in JOBS:
             JOBS[job_id]["progress"] = pct
+
+
+def _plan_files(plans: Dict[str, Dict[str, Any]]) -> List[str]:
+    """Every source file of these timelines, multi-camera tracks included."""
+    return sorted({c["file_path"] for p in plans.values()
+                   for c in (p.get("clips") or []) + [c for t in p.get("tracks") or [] for c in t] if c.get("file_path")})
+
+
+def _resolve_media(paths: List[str]) -> Dict[str, Any]:
+    """Path -> Media Pool item. The pool is read once and only missing files are imported: DaVinci may give
+    nothing back for a file that is already there, and a second send of the same wedding would come out empty."""
+    found: Dict[str, Any] = {}
+
+    def add(items: Any) -> None:
+        for it in items or []:
+            try:
+                found.setdefault(os.path.normpath(it.GetClipProperty("File Path")), it)
+            except Exception:
+                pass
+
+    def walk(folder: Any) -> None:
+        add(folder.GetClipList())
+        for sub in folder.GetSubFolderList() or []:
+            walk(sub)
+
+    try:
+        walk(resolve_adapter._current_project.GetMediaPool().GetRootFolder())
+    except Exception as e:
+        logger.info(f"Media Pool not readable: {e}")
+    missing = [p for p in paths if os.path.normpath(p) not in found]
+    if missing:
+        add(resolve_adapter.import_media_files(missing, bin_name="AI_Raw_Footage"))
+    return found
 
 
 def _append_tracks_to_resolve(plan: Dict[str, Any], items_by_path: Dict[str, Any]) -> int:
@@ -545,36 +613,10 @@ def send_to_resolve(plan_path: Optional[str] = None) -> Dict[str, Any]:
 
         created_timelines = []
         total_placed = 0
+        items_by_path = _resolve_media(_plan_files(plans_dict))
 
         for p_key, p in plans_dict.items():
             name = p.get("sequence_name") or f"01_AI_{data.get('mode', 'Edit')}_Timeline"
-            used = sorted({c["file_path"] for c in p.get("clips", []) if c.get("file_path")})
-            items = resolve_adapter.import_media_files(used, bin_name="AI_Raw_Footage")
-            items_by_path = {}
-            for it in (items or []):
-                try:
-                    items_by_path[os.path.normpath(it.GetClipProperty("File Path"))] = it
-                except Exception:
-                    pass
-
-            # Also read existing items from pool if already imported earlier
-            try:
-                pool = proj.GetMediaPool()
-                root = pool.GetRootFolder()
-                def collect_clips(folder):
-                    for clip in folder.GetClipList():
-                        try:
-                            fp = os.path.normpath(clip.GetClipProperty("File Path"))
-                            if fp not in items_by_path:
-                                items_by_path[fp] = clip
-                        except Exception:
-                            pass
-                    for sf in folder.GetSubFolderList():
-                        collect_clips(sf)
-                collect_clips(root)
-            except Exception:
-                pass
-
             # Create or select timeline
             tl = resolve_adapter.create_timeline(name)
             placed = _append_plan_to_resolve(p, items_by_path)
@@ -677,6 +719,20 @@ def render_plans_to_video(job_id: str, plans: Dict[str, Dict[str, Any]], data: D
     return results
 
 
+def _render_progress(job_id: str) -> Optional[Callable[[int, int], None]]:
+    """Says how far the clip rendering is (at most every 8 seconds) and lets Stop end it."""
+    if not job_id:
+        return None
+    last = [time.time()]
+
+    def say(done: int, total: int) -> None:
+        _check_stop(job_id)
+        if done < total and time.time() - last[0] >= 8:
+            last[0] = time.time()
+            _log(job_id, f"     … {done} of {total} clips ready", "info")
+    return say
+
+
 def prepare_plan_for_editors(plan: Dict[str, Any], out_dir: Optional[str] = None, job_id: str = "") -> int:
     """Editors lay a clip down at its source length, so a retimed cut (50% slow motion, 130% fast) would come
     out at the wrong length and push every later cut off the beat, the markers and the music ducking.
@@ -710,7 +766,9 @@ def prepare_plan_for_editors(plan: Dict[str, Any], out_dir: Optional[str] = None
         e["fx"] = "none"                     # only the speed is baked here
     done = cinematic_fx.render_timeline_fx_batch(todo, out_dir or os.path.join(code_work_dir(), "retimed"), color_preset="none",
                                                  aspect=str(plan.get("aspect_ratio") or "16:9"), fps=float(plan.get("fps") or 25.0),
-                                                 keep_source_size=True)
+                                                 keep_source_size=True, on_progress=_render_progress(job_id))
+    if job_id and done < len(todo):
+        _log(job_id, f"  {len(todo) - done} slow / fast motion cuts could not be rendered; set their speed in the editing program.", "warning")
     for e, fx in saved_fx:
         if fx is not None:
             e["fx"] = fx
@@ -848,15 +906,10 @@ def _export_plans(job_id: str, plans: Dict[str, Dict[str, Any]], target_nle: str
         if resolve_adapter.is_connected():
             resolve_by_menu = {}
             _log(job_id, "Importing footage into DaVinci Resolve Media Pool (bin: AI_Raw_Footage)...", "info")
-            used = sorted({c["file_path"] for p in plans.values() for c in p.get("clips", []) if c.get("file_path")})
-            items = resolve_adapter.import_media_files(used, bin_name="AI_Raw_Footage")
-            items_by_path = {}
-            for it in items:
-                try:
-                    items_by_path[os.path.normpath(it.GetClipProperty("File Path"))] = it
-                except Exception:
-                    pass
-            _log(job_id, f"Imported {len(items)} clips into Resolve.")
+            used = _plan_files(plans)
+            items_by_path = _resolve_media(used)
+            ready = sum(os.path.normpath(p) in items_by_path for p in used)
+            _log(job_id, f"{ready} of {len(used)} clips are in the DaVinci Resolve project.", "normal" if ready == len(used) else "warning")
             for key, p in plans.items():
                 name = p.get("sequence_name")
                 if resolve_adapter.create_timeline(name):
@@ -1653,9 +1706,10 @@ def wedding_job(job_id: str, folder: str, audio_path: str, formats: List[str], t
             trimmer = InClipTrimmer(sample_fps=4, cache_dir=in_clip_trimmer.cache_dir)
             _log(job_id, "⚡ Same-Day mode: quick analysis, every timeline ready faster", "info")
         analyzed = []
+        looked_at = _look_ahead(trimmer.analyze_clip, raw_clips)
         for i, vp in enumerate(raw_clips, 1):
             try:
-                res = _stoppable(job_id, trimmer.analyze_clip, vp)
+                res = _stoppable(job_id, looked_at, i - 1)
                 analyzed.append(res)
                 if res.get("is_still") or res.get("is_psd"):
                     _log(job_id, f"[{i}/{len(raw_clips)}] 🎨 {os.path.basename(vp)} → Graphic Layer ({'PSD' if res.get('is_psd') else 'Image'}) · Ready for Motion Graphics")
@@ -3579,6 +3633,8 @@ def director_call(name: str, args: Dict[str, Any], job_id: str = "") -> Any:
             # Render styled FX clips (and on concise edits <= 24 cuts for EDIUS/Premiere, balance color across all clips!)
             render_all_color = bool(color_balance != "none" and len(entries) <= 24 and target_nle_eff in ("edius", "premiere", "fcp", "both"))
             if has_any_fx or render_all_color:
+                if job_id:
+                    _log(job_id, "  🎞 Rendering effects, speed and colour into the clips…", "info")
                 fx_dir = os.path.join(code_work_dir(), "fx_clips")
                 fx_rendered = cinematic_fx.render_timeline_fx_batch(
                     entries,
@@ -3588,6 +3644,7 @@ def director_call(name: str, args: Dict[str, Any], job_id: str = "") -> Any:
                     fps=float(plan.get("fps") or 25.0),
                     beat_times=beat_times,
                     render_all_color_balance=render_all_color,
+                    on_progress=_render_progress(job_id),
                 )
                 if fx_rendered:
                     plan["total_duration"] = round(sum(float(e.get("duration") or 0.0) for e in entries), 2)

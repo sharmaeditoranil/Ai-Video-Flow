@@ -760,6 +760,23 @@ class PremiereAdapter:
             ET.SubElement(samplechar, "width").text = "1920"
             ET.SubElement(samplechar, "height").text = "1080"
 
+        # Every source file is described once; its other cuts and its sound only point to it. Otherwise Premiere
+        # (and DaVinci) open and index the same file again for each cut.
+        files_defined: Dict[str, str] = {}
+
+        def attach_file(item: ET.Element, path: str, fid: str) -> None:
+            abs_p = os.path.abspath(path)
+            if abs_p in files_defined:
+                ET.SubElement(item, "file", id=files_defined[abs_p])
+                return
+            files_defined[abs_p] = fid
+            el = ET.SubElement(item, "file", id=fid)
+            ET.SubElement(el, "name").text = os.path.basename(path)
+            ET.SubElement(el, "pathurl").text = "file://localhost/" + abs_p.replace("\\", "/").lstrip("/")
+            frate = ET.SubElement(el, "rate")
+            ET.SubElement(frate, "timebase").text = str(int(fps))
+            ET.SubElement(frate, "ntsc").text = "FALSE"
+
         # Video Track 1: Primary A-Roll Timeline
         vtrack = ET.SubElement(video, "track")
 
@@ -793,16 +810,7 @@ class PremiereAdapter:
             ET.SubElement(clipitem, "in").text = str(in_frame)
             ET.SubElement(clipitem, "out").text = str(out_frame)
 
-            # File node
-            file_elem = ET.SubElement(clipitem, "file", id=f"file-v-{idx}")
-            ET.SubElement(file_elem, "name").text = os.path.basename(file_path)
-            norm_p = os.path.abspath(file_path).replace("\\", "/")
-            url = f"file://localhost/{norm_p.lstrip('/')}"
-            ET.SubElement(file_elem, "pathurl").text = url
-
-            frate = ET.SubElement(file_elem, "rate")
-            ET.SubElement(frate, "timebase").text = str(int(fps))
-            ET.SubElement(frate, "ntsc").text = "FALSE"
+            attach_file(clipitem, file_path, f"file-v-{idx}")
 
             curr_frame += dur_frames
 
@@ -831,14 +839,7 @@ class PremiereAdapter:
                 ET.SubElement(b_item, "in").text = str(b_in)
                 ET.SubElement(b_item, "out").text = str(b_out)
 
-                bfile_elem = ET.SubElement(b_item, "file", id=f"file-v2-{b_idx}")
-                ET.SubElement(bfile_elem, "name").text = os.path.basename(b_path)
-                norm_bp = os.path.abspath(b_path).replace("\\", "/")
-                ET.SubElement(bfile_elem, "pathurl").text = f"file://localhost/{norm_bp.lstrip('/')}"
-
-                bfrate = ET.SubElement(bfile_elem, "rate")
-                ET.SubElement(bfrate, "timebase").text = str(int(fps))
-                ET.SubElement(bfrate, "ntsc").text = "FALSE"
+                attach_file(b_item, b_path, f"file-v2-{b_idx}")
 
         # -------------------------------------------------------------
         # Audio Section: Track A1 (Camera Audio) + Track A2 (BGM Music with Ducking)
@@ -871,15 +872,7 @@ class PremiereAdapter:
             ET.SubElement(aclipitem, "in").text = str(in_frame)
             ET.SubElement(aclipitem, "out").text = str(out_frame)
 
-            afile_elem = ET.SubElement(aclipitem, "file", id=f"file-a1-{idx}")
-            ET.SubElement(afile_elem, "name").text = os.path.basename(file_path)
-            norm_p = os.path.abspath(file_path).replace("\\", "/")
-            url = f"file://localhost/{norm_p.lstrip('/')}"
-            ET.SubElement(afile_elem, "pathurl").text = url
-
-            frate = ET.SubElement(afile_elem, "rate")
-            ET.SubElement(frate, "timebase").text = str(int(fps))
-            ET.SubElement(frate, "ntsc").text = "FALSE"
+            attach_file(aclipitem, file_path, f"file-a1-{idx}")
 
             # Wedding Story Director with a song: vows / speech keep their sound, other camera sound
             # stays as soft ambience (-20 dB) under the music
@@ -911,15 +904,7 @@ class PremiereAdapter:
             ET.SubElement(bgm_clipitem, "in").text = "0"
             ET.SubElement(bgm_clipitem, "out").text = str(curr_frame)
 
-            bgm_file = ET.SubElement(bgm_clipitem, "file", id="file-bgm-1")
-            ET.SubElement(bgm_file, "name").text = os.path.basename(audio_path)
-            norm_ap = os.path.abspath(audio_path).replace("\\", "/")
-            aurl = f"file://localhost/{norm_ap.lstrip('/')}"
-            ET.SubElement(bgm_file, "pathurl").text = aurl
-
-            bfrate = ET.SubElement(bgm_file, "rate")
-            ET.SubElement(bfrate, "timebase").text = str(int(fps))
-            ET.SubElement(bfrate, "ntsc").text = "FALSE"
+            attach_file(bgm_clipitem, audio_path, "file-bgm-1")
 
             # Auto-Ducking Volume Automation Filter on BGM
             filt = ET.SubElement(bgm_clipitem, "filter")

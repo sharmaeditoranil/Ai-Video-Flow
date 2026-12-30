@@ -104,6 +104,24 @@ def test_render_reel_is_upright_and_silent_film_has_a_sound_track(wedding, tmp_p
     assert frames == round(plan["total_duration"] * 25)
 
 
+def _first_frame_light(path):
+    raw = subprocess.run([fr._ffmpeg(), "-v", "error", "-i", path, "-frames:v", "1", "-vf", "scale=32:32,format=gray", "-f", "rawvideo", "-"],
+                         capture_output=True).stdout
+    return float(np.frombuffer(raw, np.uint8).mean())
+
+
+def test_a_reel_opens_on_its_picture_and_a_film_from_black(tmp_path):
+    src = str(tmp_path / "bright.mp4")
+    subprocess.run([fr._ffmpeg(), "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=0xd0c0a0:s=640x360:r=25:d=3", "-pix_fmt", "yuv420p", src], check=True)
+    cut = {"file_path": src, "timeline_start": 0.0, "timeline_end": 2.0, "duration": 2.0, "in_seconds": 0.0, "out_seconds": 2.0}
+    light = {}
+    for shape in ("9:16", "16:9"):
+        out = str(tmp_path / f"{shape.replace(':', 'x')}.mp4")
+        fr.render_plan({"clips": [dict(cut)], "aspect_ratio": shape, "fps": 25, "color_balance": "none"}, out, str(tmp_path / "work"), quality="preview")
+        light[shape] = _first_frame_light(out)
+    assert light["9:16"] > light["16:9"] + 20 and light["16:9"] < 24
+
+
 def test_render_refuses_what_it_cannot_do(tmp_path):
     with pytest.raises(fr.RenderError):
         fr.render_plan({"tracks": [[]]}, str(tmp_path / "x.mp4"), str(tmp_path / "w"))

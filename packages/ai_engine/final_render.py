@@ -287,9 +287,10 @@ def render_plan(plan: Dict[str, Any], out_path: str, work_dir: str, clips: Optio
         n = F(ends[i] - half[i + 1]) - F(starts[i] + half[i])
         if n <= 0:
             continue
-        # the film opens from black and closes to black with the music's fade
+        # a film opens from black and closes to black with the music's fade; a reel opens on its picture (the first
+        # frame is the hook, and the cover in the gallery)
         fades = ""
-        if i == 0:
+        if i == 0 and plan.get("open_from_black", w > h):
             fades += f",fade=t=in:st=0:d={min(0.4, n / fps / 2):.3f}"
         if i == len(entries) - 1:
             fo = min(max(0.6, float((plan.get("music_out") or {}).get("fade_seconds") or 1.0)), n / fps * 0.8)

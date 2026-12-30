@@ -40,6 +40,12 @@ jobs:
         shell: bash
         run: |
           echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | "build/dist/AI Video Flow/ai-video-flow-mcp.exe" | grep -q serverInfo
+      - name: Self-test of the finished app (makes real films with its own parts)
+        shell: bash
+        run: |
+          "build/dist/AI Video Flow/ai-video-flow-mcp.exe" --self-test > self-test.log 2>&1 \
+            || { cat self-test.log; echo "::error title=Windows self-test::$(grep -E '^(FAIL|SELF)|^ {6}' self-test.log | cut -c1-500 | tail -14 | tr '\n' '|')"; exit 1; }
+          echo "::notice title=Windows self-test::$(tail -1 self-test.log)"
       - name: AI Chat, own AI and video rendering on Windows
         shell: bash
         continue-on-error: true
@@ -74,6 +80,7 @@ jobs:
           set -o pipefail
           PYTHON="$(which python)" bash packaging/build_mac_app.sh 2>&1 | tee build.log \
             || { echo "::error title=Mac build failed::$(tail -40 build.log | tr '\n' '|')"; exit 1; }
+          echo "::notice title=Mac self-test (${{ matrix.runner }})::$(tail -1 build/self-test.log)"
       - uses: actions/upload-artifact@v4
         with:
           name: AI-Video-Flow-Mac-${{ matrix.runner }}

@@ -33,6 +33,11 @@ echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
     | "$APP/Contents/MacOS/ai-video-flow-mcp" 2>/dev/null | grep -q '"serverInfo"' \
     && echo "      MCP helper OK" || { echo "      MCP helper FAILED"; exit 1; }
 
+echo "      Self-test: the finished app makes real films with its own parts..."
+"$APP/Contents/MacOS/ai-video-flow-mcp" --self-test > build/self-test.log 2>&1 \
+    && grep '^SELF TEST' build/self-test.log || { grep '^FAIL\|^SELF\|^Trace' build/self-test.log || tail -20 build/self-test.log; exit 1; }
+codesign --verify --deep --strict "$APP"      # the self-test must leave the app as it was signed
+
 echo "[4/4] Creating DMG..."
 DMG_STAGE="build/dmg"
 rm -rf "$DMG_STAGE" && mkdir -p "$DMG_STAGE"

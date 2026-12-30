@@ -6,6 +6,7 @@ Launches the local backend controller and opens a native app window.
 Modes:
   launch_app.py          Desktop dashboard (native window, falls back to Chrome/Edge app mode or browser)
   launch_app.py --mcp    MCP stdio server for Claude Desktop (used by the standalone build)
+  launch_app.py --self-test   makes small test films with the app's own parts (used by the build)
 """
 
 import os
@@ -222,6 +223,9 @@ if __name__ == "__main__":
     if "--avf-tool-bridge" in sys.argv:   # Smart AI's tools for the editor's own AI program (own_ai.py)
         from packages.ai_engine.own_ai import run_tool_bridge
         run_tool_bridge()
+    elif "--self-test" in sys.argv:       # run by the build inside every finished installer
+        from packages.desktop_app.self_test import run as self_test
+        sys.exit(self_test())
     elif is_mcp_mode():
         from packages.mcp_server.server import run_mcp_server
         run_mcp_server()

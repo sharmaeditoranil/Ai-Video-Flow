@@ -10,6 +10,7 @@ import sys
 import shutil
 import subprocess
 import tempfile
+import threading
 import logging
 from typing import Dict, Any, Optional
 
@@ -24,34 +25,34 @@ class HyperFramesService:
         self.output_dir = os.path.join(self.workspace_root, "renders", "motion_graphics")
         os.makedirs(self.output_dir, exist_ok=True)
 
-    def is_available(self) -> Dict[str, Any]:
-        """Checks whether Node.js, npx, and HyperFrames are accessible."""
-        node_path = shutil.which("node")
-        npx_path = shutil.which("npx")
-        
-        has_cli = False
-        version = None
-        if npx_path:
-            try:
-                proc = subprocess.run(
-                    ["npx", "-y", "hyperframes", "--version"],
-                    capture_output=True,
-                    text=True,
-                    timeout=8
-                )
-                if proc.returncode == 0:
-                    has_cli = True
-                    version = proc.stdout.strip()
-            except Exception as e:
-                logger.debug(f"HyperFrames version probe: {e}")
+    _probe: Optional[Dict[str, Any]] = None
+    _probe_lock = threading.Lock()
 
-        return {
-            "node_available": bool(node_path),
-            "node_path": node_path,
-            "npx_available": bool(npx_path),
-            "hyperframes_available": has_cli,
-            "hyperframes_version": version
-        }
+    def is_available(self, wait: bool = True) -> Dict[str, Any]:
+        """Whether Node.js, npx and HyperFrames are there. The check starts npx and takes seconds, so it runs once per
+        app start; wait=False never waits for it (the status bar asks every few seconds)."""
+        node_path, npx_path = shutil.which("node"), shutil.which("npx")
+        base = {"node_available": bool(node_path), "node_path": node_path, "npx_available": bool(npx_path),
+                "hyperframes_available": False, "hyperframes_version": None}
+        if self._probe is None and not npx_path:
+            return base
+        if self._probe is None and not wait:
+            if self._probe_lock.acquire(blocking=False):      # nobody is checking yet
+                self._probe_lock.release()
+                threading.Thread(target=self.is_available, daemon=True).start()
+            return base
+        with self._probe_lock:
+            if self._probe is None:
+                found: Dict[str, Any] = {}
+                try:
+                    proc = subprocess.run(["npx", "-y", "hyperframes", "--version"], capture_output=True, text=True, timeout=8,
+                                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                    if proc.returncode == 0:
+                        found = {"hyperframes_available": True, "hyperframes_version": proc.stdout.strip()}
+                except Exception as e:
+                    logger.debug(f"HyperFrames version probe: {e}")
+                type(self)._probe = found
+        return {**base, **(self._probe or {})}
 
     def render_html_to_video(
         self,

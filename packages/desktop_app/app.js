@@ -684,6 +684,15 @@
     store.set("avf.ref", "");
   });
 
+  let editJob = "";
+  function editBusy(id) {
+    editJob = id;
+    $("btn-stop").hidden = !id;
+    $("btn-stop").disabled = false;
+    $("btn-stop").textContent = "Stop";
+  }
+  $("btn-stop").addEventListener("click", () => stopJob(editJob, $("btn-stop")));
+
   $("btn-run").addEventListener("click", async () => {
     if (!loadedFolder || loadedFolder !== $("in-folder").value.trim()) {
       if (!(await loadFolder())) return;
@@ -720,14 +729,16 @@
         return;
       }
       const job_id = started.job_id;
+      editBusy(job_id);
       const job = await pollJob(
         job_id,
         (l) => log(consoleBox, l.msg, l.level, l.t),
         (p, msg) => updateLiveProgress(p, msg)
       );
       if (job.status === "error") {
-        log(consoleBox, "Stopped: " + (job.error || "unknown error"), "error");
-        updateLiveProgress(job.progress || 0, "Error: " + (job.error || "Stopped"));
+        const stopped = job.error === "Stopped.";
+        log(consoleBox, stopped ? "Stopped." : "Stopped: " + (job.error || "unknown error"), stopped ? "info" : "error");
+        updateLiveProgress(job.progress || 0, stopped ? "Stopped." : "Error: " + (job.error || "Stopped"));
       } else {
         const vids = (job.result && job.result.final_videos) || [];
         const where = { resolve: "DaVinci Resolve", premiere: "Premiere Pro", edius: "EDIUS", fcp: "Final Cut Pro", both: "all editors" }[nle];
@@ -743,6 +754,7 @@
       log(consoleBox, e.message, "error");
       updateLiveProgress(0, "Error: " + e.message);
     } finally {
+      editBusy("");
       btn.disabled = false;
       btn.textContent = "Make my edit";
     }
@@ -944,7 +956,7 @@
     btnReedit.addEventListener("click", async () => {
       const prompt = $("in-reedit-prompt").value.trim();
       const refVideo = $("in-reedit-ref") ? $("in-reedit-ref").value.trim() : "";
-      if (!prompt && !refVideo) return alert("Likhiye kya badalna hai, ya ek reference video chuniye.");
+      if (!prompt && !refVideo) return alert("Write what should change, or choose a reference video.");
       const timeline = $("reedit-timeline-select").value;
       const prog = $("progress");
       btnReedit.disabled = true;
@@ -956,23 +968,29 @@
       log(consoleBox, `Changing the edit: ${prompt || "match the reference"}`, "info");
 
       try {
-        const res = await api("/api/re-edit-timeline", { prompt, timeline, target_nle: nle, ref_video: refVideo });
+        const res = await api("/api/re-edit-timeline", { prompt, timeline, target_nle: nle, ref_video: refVideo, deliver });
         if (!res.success) {
           log(consoleBox, res.error || "Re-Edit could not be started.", "error");
           updateLiveProgress(0, "Error: " + (res.error || "Failed"));
           return;
         }
+        editBusy(res.job_id);
         const job = await pollJob(
           res.job_id,
           (l) => log(consoleBox, l.msg, l.level, l.t),
           (p, msg) => updateLiveProgress(p, msg)
         );
         if (job.status === "error") {
-          log(consoleBox, "Re-Edit stopped: " + (job.error || "unknown error"), "error");
-          updateLiveProgress(job.progress || 0, "Error: " + (job.error || "Stopped"));
+          const stopped = job.error === "Stopped.";
+          log(consoleBox, stopped ? "Stopped." : "Re-Edit stopped: " + (job.error || "unknown error"), stopped ? "info" : "error");
+          updateLiveProgress(job.progress || 0, stopped ? "Stopped." : "Error: " + (job.error || "Stopped"));
         } else {
           log(consoleBox, "The new edit is ready.", "info");
-          updateLiveProgress(100, "Done. The new edit is in your editor.");
+          const vids = (job.result && job.result.final_videos) || [];
+          updateLiveProgress(100, deliver === "video"
+            ? (vids.length ? "Done. The new video is in the output folder." : "The video could not be made. Open Details to see why.")
+            : "Done. The new edit is in your editor." + (vids.length ? " The new video too." : ""));
+          if (vids.length && job.result.final_video_dir) api("/api/open-folder", { path: job.result.final_video_dir });
         }
         loadLastPlan();
         fetchStatus();
@@ -980,6 +998,7 @@
         log(consoleBox, e.message, "error");
         updateLiveProgress(0, "Error: " + e.message);
       } finally {
+        editBusy("");
         btnReedit.disabled = false;
         btnReedit.textContent = "Change the edit";
       }
@@ -987,60 +1006,229 @@
   }
 
   // ------------------------------------------------------------------
-  // AI Assistant
+  // AI Chat: works like Claude Code. Shows what the AI thinks, looks at and makes, and can be stopped.
   // ------------------------------------------------------------------
   const chatLog = $("chat-log");
+  let chatJob = "";
+  const make = (tag, cls = "", text = "") => {
+    const el = document.createElement(tag);
+    if (cls) el.className = cls;
+    if (text) el.textContent = text;
+    return el;
+  };
+  const mediaUrl = (path) => `/api/media?t=${encodeURIComponent(TOKEN)}&p=${encodeURIComponent(path)}`;
+
+  // The newest line stays in view, also when a picture or video grows in later. Scrolling up to read stops that.
+  let follow = true, chatTop = 0;
+  const chatEnd = () => { if (follow) chatLog.scrollTop = chatLog.scrollHeight; };
+  chatLog.addEventListener("scroll", () => {
+    if (chatLog.scrollTop < chatTop - 4) follow = false;
+    if (chatLog.scrollHeight - chatLog.scrollTop - chatLog.clientHeight < 60) follow = true;
+    chatTop = chatLog.scrollTop;
+  });
+  ["load", "loadedmetadata"].forEach((ev) => chatLog.addEventListener(ev, chatEnd, true));
+  function chatAdd(el) {
+    chatLog.appendChild(el);
+    chatEnd();
+    return el;
+  }
   function addMsg(text, cls) {
-    const d = document.createElement("div");
-    d.className = `msg ${cls}`;
-    d.textContent = text;
-    chatLog.appendChild(d);
-    chatLog.scrollTop = chatLog.scrollHeight;
-    return d;
+    const d = make("div", `msg ${cls}`);
+    if (cls === "bot" || cls === "note") markdown(d, text); else d.textContent = text;
+    return chatAdd(d);
+  }
+
+  // The few Markdown marks an answer uses. Built from text nodes only, so an answer can never run anything here.
+  function inline(el, text) {
+    text.split(/(\*\*[^*]+\*\*|`[^`]+`)/).forEach((part) => {
+      if (/^\*\*[^*]+\*\*$/.test(part)) el.append(inline(make("b"), part.slice(2, -2)));
+      else if (/^`[^`]+`$/.test(part)) el.append(make("code", "", part.slice(1, -1)));
+      else if (part) el.append(part);
+    });
+    return el;
+  }
+  function markdown(box, text) {
+    const lines = String(text).replace(/\r/g, "").split("\n");
+    let list = null, para = null;
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i], item = line.match(/^\s*(?:[-*•]|(\d+)[.)])\s+(.*)$/), head = line.match(/^#{1,6}\s+(.*)$/);
+      if (/^\s*```/.test(line)) {
+        const code = [];
+        while (++i < lines.length && !/^\s*```/.test(lines[i])) code.push(lines[i]);
+        box.append(make("pre", "", code.join("\n")));
+        list = para = null;
+      } else if (/^\s*\|.*\|\s*$/.test(line)) {
+        const table = make("table");
+        for (; i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i]); i++) {
+          if (/^[\s|:-]+$/.test(lines[i])) continue;
+          const tr = make("tr");
+          lines[i].trim().slice(1, -1).split("|").forEach((c) => tr.append(inline(make(table.children.length ? "td" : "th"), c.trim())));
+          table.append(tr);
+        }
+        i--;
+        box.append(table);
+        list = para = null;
+      } else if (item) {
+        const kind = item[1] ? "OL" : "UL";
+        if (!list || list.tagName !== kind) { list = make(kind.toLowerCase()); if (item[1]) list.start = Number(item[1]); box.append(list); }
+        list.append(inline(make("li"), item[2]));
+        para = null;
+      } else if (head) {
+        box.append(inline(make("h3"), head[1]));
+        list = para = null;
+      } else if (!line.trim() || /^\s*(-{3,}|\*{3,})\s*$/.test(line)) {
+        list = para = null;
+      } else {
+        if (para) para.append(make("br")); else { para = make("p"); box.append(para); }
+        inline(para, line);
+        list = null;
+      }
+    }
+  }
+
+  // One answer in the making: the current step with a clock, the frames it looks at, and every detail on demand
+  function chatWork() {
+    const box = make("div", "work"), top = make("div", "work-now"), what = make("span", "", "Soch raha hoon"), clock = make("small", "", "0:00");
+    const more = make("details", "work-more"), sum = make("summary", "", "Details"), list = make("div", "work-log");
+    let steps = 0, strip = null, last = "";
+    const began = Date.now();
+    const passed = () => { const s = Math.round((Date.now() - began) / 1000); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; };
+    const timer = setInterval(() => { clock.textContent = passed(); }, 1000);
+    top.append(make("i", "dot"), what, clock);
+    more.append(sum, list);
+    more.hidden = true;
+    box.append(top, more);
+    chatAdd(box);
+    const under = (el) => { chatAdd(el); chatAdd(box); };     // the current step always stays last
+    return {
+      log(l) {
+        if (l.level === "say") { strip = null; return under(noteOf(l.msg)); }
+        if (l.level === "video") { strip = null; return under(videoOf(l)); }
+        if (l.level === "pictures") {
+          if (!strip || strip.children.length > 40) { strip = make("div", "strip"); under(strip); }
+          l.paths.forEach((p) => {
+            const img = make("img");
+            img.src = mediaUrl(p);
+            img.alt = "Frame the AI looked at";
+            strip.append(img);
+          });
+          strip.scrollLeft = strip.scrollWidth;
+          return undefined;
+        }
+        more.hidden = false;
+        if (l.level === "step") {
+          steps += 1;
+          sum.textContent = `${steps} step${steps === 1 ? "" : "s"}`;
+          if (l.msg !== last) strip = null;
+          last = l.msg;
+          what.textContent = l.msg;
+        } else if (l.level !== "error") what.textContent = l.msg.trim().slice(0, 110);
+        log(list, l.msg, l.level, l.t);
+        return undefined;
+      },
+      end(text) {
+        clearInterval(timer);
+        box.classList.add("over");
+        what.textContent = text;
+        clock.textContent = passed();
+        if (more.hidden) box.remove();
+      },
+    };
+  }
+  function noteOf(text) { const d = make("div", "msg note"); markdown(d, text); return d; }
+  function videoOf(l) {
+    const box = make("figure", "chat-video"), v = make("video"), cap = make("figcaption"), open = make("button", "link", "Show in folder");
+    v.src = mediaUrl(l.path);
+    v.controls = true;
+    v.preload = "metadata";
+    v.playsInline = true;
+    v.addEventListener("loadedmetadata", () => { v.currentTime = Math.min(2, v.duration / 4); }, { once: true });   // a picture instead of the black start
+    v.addEventListener("play", () => { v.currentTime = 0; }, { once: true });
+    open.type = "button";
+    open.addEventListener("click", () => api("/api/open-folder", { path: l.path }));
+    cap.append(make("span", "", l.msg), open);
+    box.append(v, cap);
+    return box;
+  }
+
+  function chatBusy(on) {
+    $("chat-send").hidden = on;
+    $("chat-stop").hidden = !on;
+    $("chat-stop").disabled = false;
+    $("chat-stop").textContent = "Stop";
+    $("chat-reset").disabled = on;
+    $("chips").hidden = on || chatLog.querySelectorAll(".msg.user").length > 0;
   }
 
   async function sendChat(text) {
     text = text.trim();
-    if (!text) return;
+    if (!text || chatJob) return;
     $("chat-text").value = "";
+    follow = true;
     addMsg(text, "user");
-    $("chat-send").disabled = true;
-    const thinking = addMsg("Thinking…", "tool");
+    chatJob = "starting";
+    chatBusy(true);
+    const work = chatWork();
     try {
-      const r = await api("/api/assistant/send", { text });
+      const r = await api("/api/assistant/send", {
+        text, nle, deliver, mode, folder: $("in-folder").value.trim(), song: $("in-audio").value.trim(), reference: $("in-ref").value.trim(),
+      });
       if (!r.success) throw new Error(r.error);
-      const job = await pollJob(r.job_id, (l) => addMsg("⚙ " + l.msg, "tool"));
-      thinking.remove();
-      if (job.status === "error") addMsg(job.error || "Something went wrong.", "err");
-      else addMsg(job.result.reply, "bot");
+      chatJob = r.job_id;
+      const job = await pollJob(r.job_id, work.log);
+      if (job.status === "error") {
+        const stopped = job.error === "Stopped.";
+        work.end(stopped ? "Stopped" : "Ruk gaya");
+        addMsg(stopped ? "Rok diya. Jo ban chuka hai wo safe hai. Aage kya karna hai, likhiye." : job.error || "Something went wrong.", stopped ? "bot" : "err");
+      } else {
+        work.end("Ho gaya");
+        addMsg(job.result.reply, "bot");
+      }
       fetchStatus();
+      fetchLicense();
+      loadLastPlan();
     } catch (e) {
-      thinking.remove();
+      work.end("Ruk gaya");
       addMsg(e.message, "err");
     } finally {
-      $("chat-send").disabled = false;
+      chatJob = "";
+      chatBusy(false);
       $("chat-text").focus();
     }
   }
+  async function stopJob(id, btn) {
+    if (!id || id === "starting") return;
+    btn.disabled = true;
+    btn.textContent = "Stopping…";
+    await api("/api/job/stop", { job_id: id }).catch(() => {});
+  }
+  $("chat-stop").addEventListener("click", () => stopJob(chatJob, $("chat-stop")));
 
-  // Attach a song / image / reference video: its path goes into the message, Smart AI opens it with its tools
-  $("chat-attach").addEventListener("click", async () => {
-    const r = await api("/api/browse", { kind: "file", prompt: "Gaana, image ya reference video chuniye" });
+  // Attach a footage folder, or a song / image / reference video: the path goes into the message, the AI opens it with its tools
+  async function attach(kind, prompt) {
+    const r = await api("/api/browse", { kind, prompt });
     if (!r || !r.path) return;
     const box = $("chat-text");
     box.value = (box.value.trim() ? box.value.trim() + " " : "") + `"${r.path}" `;
     box.focus();
-  });
+  }
+  $("chat-folder").addEventListener("click", () => attach("folder", "Footage ka folder chuniye"));
+  $("chat-attach").addEventListener("click", () => attach("file", "Gaana, image ya reference video chuniye"));
 
   $("chat-form").addEventListener("submit", (e) => { e.preventDefault(); sendChat($("chat-text").value); });
   $("chat-text").addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendChat($("chat-text").value); }
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); sendChat($("chat-text").value); }
+    if (e.key === "Escape" && chatJob) stopJob(chatJob, $("chat-stop"));
   });
-  document.querySelectorAll(".chip").forEach((c) => c.addEventListener("click", () => sendChat(c.textContent)));
+  document.querySelectorAll(".chip").forEach((c) => c.addEventListener("click", () => {
+    $("chat-text").value = c.textContent + " ";     // the editor adds a folder or a wish before it starts
+    $("chat-text").focus();
+  }));
   $("chat-reset").addEventListener("click", async () => {
     await api("/api/assistant/reset", {});
     chatLog.innerHTML = "";
     addMsg("New conversation. Kya karna hai?", "bot");
+    chatBusy(false);
   });
 
   // ------------------------------------------------------------------
@@ -1313,7 +1501,7 @@
   setInterval(fetchLicense, 60000);
 })();
 
-// Smart AI · Advanced: allow the agent to write and run its own code (off by default)
+// Smart AI · Advanced: whether the agent may write and run its own code
 (function () {
   const cb = document.getElementById("chk-allow-code");
   const note = document.getElementById("allow-code-note");

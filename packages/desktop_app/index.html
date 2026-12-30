@@ -30,7 +30,7 @@
         <img class="brand-logo" src="logo.png" alt="">
         <div class="brand-text">
           <div class="brand-name">AI Video Flow</div>
-          <div class="brand-sub" id="app-version">v1.1.28</div>
+          <div class="brand-sub" id="app-version">v1.1.29</div>
         </div>
       </div>
 
@@ -177,6 +177,7 @@
                   <span class="prog-percent" id="prog-percent"></span>
                 </div>
                 <div class="progress-track"><div class="bar"></div></div>
+                <button class="link" type="button" id="btn-stop" hidden>Stop</button>
                 <ol class="prog-steps">
                   <li id="pstep-scan">Read the footage</li>
                   <li id="pstep-audio">Listen to the music and sound</li>
@@ -243,22 +244,24 @@
           <div class="chat">
             <div class="chat-lock" id="chat-lock" hidden>
               <h2>Talk to your own AI here</h2>
-              <p>Connect Claude, ChatGPT or Antigravity. Then write what you want in Hindi, Hinglish or English and it edits your timeline.</p>
+              <p>Connect Claude, ChatGPT or Antigravity. Then write what you want in Hindi, Hinglish or English. It opens your footage, looks at it, listens to the song and makes the edit here.</p>
               <button class="btn btn-primary" type="button" data-open-ai>Connect your AI</button>
             </div>
             <div class="chat-log" id="chat-log">
-              <div class="msg bot">Namaste! Timeline me kya karna hai? Hindi, Hinglish ya English me likhiye.</div>
+              <div class="msg bot">Namaste! Footage ka folder chuniye aur likhiye kya banana hai. Hindi, Hinglish ya English, jaise aap bolte hain.</div>
             </div>
             <div class="chips" id="chips">
-              <button class="chip">Gaana sun ke 60 second ka teaser banao, cuts beat par</button>
-              <button class="chip">Highlight me emotional shots drop par rakho, slow motion ke saath</button>
-              <button class="chip">Music ko dialogue ke neeche halka karo</button>
+              <button class="chip" type="button">Is footage ka 60 second ka cinematic teaser banao, cuts beat par</button>
+              <button class="chip" type="button">Highlight me emotional shots drop par rakho, slow motion ke saath</button>
+              <button class="chip" type="button">Shuru me dulha dulhan ke naam ka title banao</button>
             </div>
             <form class="chat-input" id="chat-form">
-              <button class="icon-btn" type="button" id="chat-attach" title="Attach a song, image or reference video"><svg class="ico"><use href="#i-clip"/></svg></button>
-              <textarea id="chat-text" rows="1" placeholder="Kya karna hai, likhiye"></textarea>
+              <button class="icon-btn" type="button" id="chat-folder" title="Choose a footage folder" aria-label="Choose a footage folder"><svg class="ico"><use href="#i-folder"/></svg></button>
+              <button class="icon-btn" type="button" id="chat-attach" title="Attach a song, image or reference video" aria-label="Attach a song, image or reference video"><svg class="ico"><use href="#i-clip"/></svg></button>
+              <textarea id="chat-text" rows="1" placeholder="Kya karna hai, likhiye" aria-label="Message"></textarea>
               <button class="link" type="button" id="chat-reset">New chat</button>
               <button class="btn btn-primary" type="submit" id="chat-send">Send</button>
+              <button class="btn" type="button" id="chat-stop" hidden>Stop</button>
             </form>
           </div>
         </section>

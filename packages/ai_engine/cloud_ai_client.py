@@ -10,6 +10,7 @@ authenticates with its license key + machine id, the server checks the license a
 from __future__ import annotations
 
 import os
+import threading
 import json
 import base64
 import logging
@@ -696,14 +697,19 @@ class CloudAIClient:
         on_event: Optional[Callable[[str, str], None]] = None,
         max_steps: int = 100,
         system_extra: str = "",
+        stop: Optional[threading.Event] = None,
+        session: Optional[Dict[str, str]] = None,
     ) -> str:
         """Runs one user turn to completion. `history` is extended in place so the chat keeps context.
-        A tool may return {"_content": [blocks]} to hand back images (frames it looked at) instead of JSON."""
+        A tool may return {"_content": [blocks]} to hand back images (frames it looked at) instead of JSON.
+        `stop`: the editor pressed Stop. `session`: AI Chat, where Claude keeps everything it has seen (own_ai)."""
         route = self.route()
         if route == "own":
-            return self._own_turn(history, user_text, tools, execute, on_event, system_extra)
+            return self._own_turn(history, user_text, tools, execute, on_event, system_extra, stop, session)
         history.append({"role": "user", "content": user_text})
         for _ in range(max_steps):
+            if stop is not None and stop.is_set():
+                raise CloudAIError("Stopped.")
             response = self._create(
                 max_tokens=16000 if route == "relay" else 64000,
                 system=ASSISTANT_SYSTEM + system_extra,
@@ -729,7 +735,7 @@ class CloudAIClient:
             if on_event:  # what Smart AI says between tool calls ("Song dekh liya, ab footage dekh raha hoon…")
                 for b in response.content:
                     if b.type == "text" and b.text.strip():
-                        on_event("text", b.text.strip()[:400])
+                        on_event("text", b.text.strip()[:1500])
             results = []
             for tu in tool_uses:
                 if on_event:
@@ -746,13 +752,20 @@ class CloudAIClient:
             history.append({"role": "user", "content": results})
         return "I stopped after many steps. Tell me what to do next."
 
-    def _own_turn(self, history, user_text, tools, execute, on_event, system_extra) -> str:
+    def _own_turn(self, history, user_text, tools, execute, on_event, system_extra, stop=None, session=None) -> str:
         """The same turn on the editor's own AI program, which runs the tool loop itself. Earlier messages of the
         chat go along as text; `history` keeps the plain exchange."""
         earlier = _history_text(history)
-        prompt = (f"Conversation so far:\n{earlier}\n\nThe editor's new message:\n{user_text}" if earlier else user_text)
+        with_earlier = (f"Conversation so far:\n{earlier}\n\nThe editor's new message:\n{user_text}" if earlier else user_text)
+
+        def run(prompt: str) -> str:
+            return own_ai.run_agent(ASSISTANT_SYSTEM + system_extra, prompt, tools, execute, on_event=on_event,
+                                    stop=stop, web=session is not None, session=session)
         try:
-            reply = own_ai.run_agent(ASSISTANT_SYSTEM + system_extra, prompt, tools, execute, on_event=on_event)
+            try:
+                reply = run(user_text if session and session.get("id") else with_earlier)
+            except own_ai.OwnAISessionLost:
+                reply = run(with_earlier)
         except own_ai.OwnAIError as e:
             raise CloudAIError(str(e))
         history.append({"role": "user", "content": user_text})

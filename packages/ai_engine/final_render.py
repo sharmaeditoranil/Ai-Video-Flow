@@ -28,6 +28,7 @@ logger = logging.getLogger("ai_video_flow.final_render")
 STILL_EXTS = {".psd", ".psb", ".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp"}
 XFADE = {"cross_dissolve": "fade", "dip_white": "fadewhite", "dip_black": "fadeblack", "whip_pan": "hblur",
          "light_leak": "fadewhite", "zoom_punch": "zoomin", "film_burn": "fadewhite"}
+GROUP = 40            # so many cuts' own sounds are mixed in one ffmpeg run
 QUALITIES = {
     # name: (scale of the 1080-class frame, x264 preset, crf)
     "preview": (1 / 3.0, "ultrafast", 30),
@@ -207,6 +208,8 @@ def render_plan(plan: Dict[str, Any], out_path: str, work_dir: str, clips: Optio
     """Renders `plan` to `out_path` (MP4, H.264 + AAC). `clips` = the analysed clips (for face framing and
     clip lengths). Returns {"path", "duration", "width", "height", "fps", "cuts", "transitions", "audio"}."""
     from packages.ai_engine.fcp_xml import media_info
+    if plan.get("tracks") and plan.get("film_clips"):      # several cameras of one talk: the film with switched angles
+        plan = {**plan, "tracks": None, "clips": plan["film_clips"]}
     if plan.get("tracks"):
         raise RenderError("A multi-camera track layout is made for the editing program, not for a finished video.")
     entries = [dict(e) for e in (plan.get("clips") or []) if e.get("file_path") and float(e.get("duration") or 0) > 0]
@@ -311,8 +314,12 @@ def render_plan(plan: Dict[str, Any], out_path: str, work_dir: str, clips: Optio
 
     if todo:
         with ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(todo)))) as pool:
-            for fut in [pool.submit(work, j) for j in todo]:
-                fut.result()
+            try:
+                for fut in [pool.submit(work, j) for j in todo]:
+                    fut.result()
+            except BaseException:                       # an error or Stop: the cuts still waiting are not made
+                pool.shutdown(wait=False, cancel_futures=True)
+                raise
 
     say(78, "Joining the film…")
     lst = os.path.join(work_dir, f"join_{hashlib.sha1(out_path.encode('utf-8')).hexdigest()[:10]}.txt")
@@ -374,22 +381,42 @@ def _mix_audio(plan: Dict[str, Any], entries: List[Dict[str, Any]], total: float
         add(["-i", song], chain)
         info["music"] = True
     with_song = info["music"]
+    own_sound: List[Tuple[int, List[str], str]] = []      # (starts at ms, ffmpeg input, filter chain without the delay)
     for e in entries:
         own = bool(e.get("keep_audio") or e.get("duck_music"))
         if (not own and with_song) or e.get("is_still"):
             continue                       # under a song only vows / speech keep their sound
-        src = e["file_path"]
+        src = e.get("sound_file") or e["file_path"]      # another angle keeps the main camera's sound
         if not media_info(src).get("audio"):
             continue
         a, speed, _ = _entry_source(e)
+        if e.get("sound_file"):
+            a = float(e.get("sound_in") or 0.0)
         if abs(speed - 1.0) > 0.01:
             continue                       # retimed cuts have no usable sound
         dur = float(e["duration"])
         ms = int(round(float(e["timeline_start"]) * 1000))
-        gain = 1.0
-        add(["-ss", f"{max(0.0, a):.3f}", "-t", f"{dur:.3f}", "-i", src],
-            f"afade=t=in:st=0:d=0.04,afade=t=out:st={max(0.0, dur - 0.06):.3f}:d=0.06,volume={gain},adelay={ms}|{ms}")
+        own_sound.append((ms, ["-ss", f"{max(0.0, a):.3f}", "-t", f"{dur:.3f}", "-i", src],
+                          f"afade=t=in:st=0:d=0.04,afade=t=out:st={max(0.0, dur - 0.06):.3f}:d=0.06"))
         info["vows" if own else "camera_sound"] += 1
+    group_files: List[str] = []
+    if len(own_sound) <= GROUP:
+        for ms, args, chain in own_sound:
+            add(args, f"{chain},adelay={ms}|{ms}")
+    else:
+        # A podcast has hundreds of cuts; that many open files is more than a computer allows. Neighbouring
+        # cuts are first put together into one sound file each.
+        for g in range(0, len(own_sound), GROUP):
+            group = own_sound[g:g + GROUP]
+            t0 = group[0][0]
+            tmp = f"{os.path.splitext(wav)[0]}_g{g // GROUP:03d}.wav"
+            args = [x for _, a_, _ in group for x in a_]
+            fc = ";".join(f"[{i}:a]{ch},aresample=48000,aformat=channel_layouts=stereo,adelay={ms - t0}|{ms - t0}[a{i}]"
+                          for i, (ms, _, ch) in enumerate(group))
+            fc += ";" + "".join(f"[a{i}]" for i in range(len(group))) + f"amix=inputs={len(group)}:normalize=0:duration=longest[out]"
+            _run([ff, "-v", "error", "-y", *args, "-filter_complex", fc, "-map", "[out]", "-ar", "48000", "-ac", "2", tmp])
+            group_files.append(tmp)
+            add(["-i", tmp], f"adelay={t0}|{t0}")
     sfx = plan.get("sfx_track") or ""
     if sfx and os.path.isfile(sfx):
         add(["-i", sfx], f"atrim=0:{total:.3f},volume=0.9")
@@ -405,5 +432,10 @@ def _mix_audio(plan: Dict[str, Any], entries: List[Dict[str, Any]], total: float
         mix = "".join(labels) + (f"amix=inputs={len(labels)}:normalize=0:duration=longest," if len(labels) > 1 else "anull,")
         fc = ";".join(parts) + ";" + mix + f"{LOUDNESS},apad=whole_dur={total:.3f},atrim=0:{total:.3f}[out]"
         _run([ff, "-v", "error", "-y", *inputs, "-filter_complex", fc, "-map", "[out]", "-ar", "48000", "-ac", "2", wav])
+    for tmp in group_files:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
     info["file"] = wav
     return info

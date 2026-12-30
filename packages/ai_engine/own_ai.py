@@ -5,7 +5,8 @@ Smart AI runs on the AI the editor already has: Claude (Claude Code), ChatGPT (C
 their own Claude API key. For the first three the app starts the vendor's own, unmodified command line program,
 which is signed in by the editor through the vendor's own sign-in. The app never sees, asks for or stores those
 sign-ins. The AI works through the app's Director tools only: a small local bridge (MCP) hands it the tools and the
-frames it asks to see. Its own shell, file-writing and web tools are switched off.
+frames it asks to see. Its own shell and file tools are switched off (the app's own `run_code` runs scripts in a
+sandbox instead); in AI Chat, Claude may also search the web.
 """
 
 from __future__ import annotations
@@ -89,6 +90,18 @@ CLAUDE_API_DEFAULT = "claude-opus-5-6"
 
 class OwnAIError(RuntimeError):
     pass
+
+
+class OwnAISignedOut(OwnAIError):
+    """The AI program is there, but nobody is signed in to it."""
+
+
+class OwnAIStopped(OwnAIError):
+    """The editor pressed Stop."""
+
+
+class OwnAISessionLost(OwnAIError):
+    """The AI program no longer has the earlier part of this chat."""
 
 
 # ----------------------------------------------------------------------
@@ -219,7 +232,9 @@ def find_program(provider: str) -> str:
 def _env() -> Dict[str, str]:
     """The editor's own environment, without leftovers of a program that may have started this app."""
     drop = ("CLAUDECODE", "CLAUDE_CODE_", "CLAUDE_AGENT_SDK", "CLAUDE_EFFORT", "CLAUDE_PID", "_PYI_", "_MEIPASS")
-    env = {k: v for k, v in os.environ.items() if not k.startswith(drop)}
+    # A stray API key on the computer would win over the editor's own plan: an old key stops Smart AI, a good one is billed
+    keys = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY")
+    env = {k: v for k, v in os.environ.items() if not k.startswith(drop) and k not in keys}
     env["MCP_TIMEOUT"] = "60000"               # Claude Code: tool server start (ms)
     env["MCP_TOOL_TIMEOUT"] = "3600000"        # ... one tool call, renders take minutes
     env["MAX_MCP_OUTPUT_TOKENS"] = "120000"    # ... contact sheets are bigger than the default limit
@@ -254,7 +269,7 @@ def check(provider: str, fresh: bool = False) -> Dict[str, Any]:
         path = find_program(provider)
         out = {"installed": bool(path), "signed_in": False, "plan": ""}
         if path and provider == "claude":
-            code, text = _run([path, "auth", "status"])
+            code, text = _run([path, "--setting-sources", "", "auth", "status"])   # the plan, not an API key in its settings
             try:
                 info = json.loads(text[text.index("{"):text.rindex("}") + 1])
                 out["signed_in"] = bool(info.get("loggedIn"))
@@ -424,9 +439,12 @@ def connect(provider: str, key: str = "") -> Dict[str, Any]:
         st = check(provider, fresh=True)
         if not st["installed"] or not st["signed_in"]:
             return {"success": False, "needs_setup": True, **st}
-        ask("Reply with the single word OK.", {"type": "object", "properties": {"reply": {"type": "string"}},
-                                               "required": ["reply"], "additionalProperties": False},
-            provider=provider, model=model, timeout=150)
+        try:
+            ask("Reply with the single word OK.", {"type": "object", "properties": {"reply": {"type": "string"}},
+                                                   "required": ["reply"], "additionalProperties": False},
+                provider=provider, model=model, timeout=150)
+        except OwnAISignedOut:      # the status said signed in (an API key somewhere), the plan itself is not
+            return {"success": False, "needs_setup": True, **st}
     with _LOCK:
         d = _load()
         d["provider"] = provider
@@ -622,9 +640,25 @@ def _friendly(provider: str, message: str) -> str:
     return f"{name}: {message[:400] or 'stopped without an answer'}"
 
 
+def _kill(proc: "subprocess.Popen") -> None:
+    """Ends the program at once. On Windows the helpers it started would live on (and keep our pipe open), so the
+    whole tree goes."""
+    if os.name == "nt" and proc.poll() is None:
+        try:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except (OSError, subprocess.SubprocessError):
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
 def _pump(cmd: List[str], cwd: str, stdin_data: str, on_line: Callable[[Dict[str, Any]], None], timeout: float,
-          env: Optional[Dict[str, str]] = None) -> Tuple[int, str]:
-    """Starts the program, feeds stdin, hands every JSON line to on_line. Returns (exit code, stderr tail)."""
+          env: Optional[Dict[str, str]] = None, stop: Optional[threading.Event] = None) -> Tuple[int, str]:
+    """Starts the program, feeds stdin, hands every JSON line to on_line. Returns (exit code, stderr tail).
+    `stop` ends the program at once (the editor pressed Stop)."""
     proc = subprocess.Popen(cmd, cwd=cwd, env=env or _env(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     _RUNNING.add(proc)
@@ -645,12 +679,18 @@ def _pump(cmd: List[str], cwd: str, stdin_data: str, on_line: Callable[[Dict[str
 
     def expire():
         timed_out.set()
-        proc.kill()
+        _kill(proc)
 
     timer = threading.Timer(timeout, expire)
     timer.daemon = True
     timer.start()
-    threads = [threading.Thread(target=f, daemon=True) for f in (feed, drain)]
+    def watch():
+        while proc.poll() is None:
+            if stop.wait(0.3):
+                _kill(proc)
+                return
+
+    threads = [threading.Thread(target=f, daemon=True) for f in ((feed, drain, watch) if stop is not None else (feed, drain))]
     [t.start() for t in threads]
     try:
         for raw in proc.stdout:
@@ -664,9 +704,11 @@ def _pump(cmd: List[str], cwd: str, stdin_data: str, on_line: Callable[[Dict[str
     finally:
         timer.cancel()
         if proc.poll() is None:
-            proc.kill()
+            _kill(proc)
         _RUNNING.discard(proc)
     threads[1].join(2)
+    if stop is not None and stop.is_set():
+        raise OwnAIStopped("Stopped.")
     if timed_out.is_set():
         raise OwnAIError("The AI took too long and was stopped.")
     return code, b"".join(err).decode("utf-8", "replace")[-1500:]
@@ -675,24 +717,38 @@ def _pump(cmd: List[str], cwd: str, stdin_data: str, on_line: Callable[[Dict[str
 class _Reader:
     """Turns the three programs' event streams into: progress notes, the final text, the JSON answer, an error."""
 
-    def __init__(self, provider: str, on_text: Optional[Callable[[str], None]] = None):
-        self.provider, self.on_text = provider, on_text
+    def __init__(self, provider: str, on_text: Optional[Callable[[str], None]] = None,
+                 on_tool: Optional[Callable[[str], None]] = None):
+        self.provider, self.on_text, self.on_tool = provider, on_text, on_tool
         self.text, self.pending, self.error, self.data, self.done = "", "", "", None, False
+        self.said, self.session = "", ""
 
     def _say(self, text: str) -> None:
-        """A message is progress until the next one arrives; the last one is the answer."""
-        if self.pending and self.on_text:
-            self.on_text(self.pending[:400])
+        """A message is progress until the next one arrives (or a tool is used); the last one is the answer."""
+        if self.pending and self.on_text and self.pending != self.said:
+            self.on_text(self.pending[:1500])
+        self.said = ""
         self.pending = text.strip()
+
+    def _working(self) -> None:
+        """A tool is used after the last message, so that message was progress: show it now, not minutes later."""
+        if self.pending and self.on_text and self.pending != self.said:
+            self.on_text(self.pending[:1500])
+            self.said = self.pending
 
     def __call__(self, m: Dict[str, Any]) -> None:
         getattr(self, f"_{self.provider}")(m)
 
     def _claude(self, m: Dict[str, Any]) -> None:
+        self.session = str(m.get("session_id") or self.session)
         if m.get("type") == "assistant" and not m.get("parent_tool_use_id"):
             for b in (m.get("message") or {}).get("content") or []:
                 if b.get("type") == "text" and b.get("text", "").strip():
                     self._say(b["text"])
+                elif b.get("type") == "tool_use":
+                    self._working()
+                    if self.on_tool and not str(b.get("name", "")).startswith("mcp__"):   # ours are reported by the bridge
+                        self.on_tool(str(b.get("name")))
         elif m.get("type") == "result":
             self.done = True
             if m.get("is_error") or str(m.get("subtype", "")).startswith("error"):
@@ -705,6 +761,8 @@ class _Reader:
         t, item = m.get("type"), m.get("item") or {}
         if t == "item.completed" and item.get("type") == "agent_message" and str(item.get("text", "")).strip():
             self._say(item["text"])
+        elif t == "item.started" and item.get("type") == "mcp_tool_call":
+            self._working()
         elif t == "turn.completed":
             self.done, self.text = True, self.pending
             self.error = ""
@@ -747,13 +805,17 @@ def _need_program(provider: str) -> str:
 
 def _finish(provider: str, reader: _Reader, code: int, err: str) -> None:
     if reader.error or not reader.done:
-        raise OwnAIError(_friendly(provider, reader.error or err.strip() or f"stopped (exit {code})"))
+        text = _friendly(provider, reader.error or err.strip() or f"stopped (exit {code})")
+        raise (OwnAISignedOut if "is signed out" in text else OwnAIError)(text)
 
 
 def run_agent(system: str, prompt: str, tools: List[Dict[str, Any]], execute: Callable[[str, Dict[str, Any]], Any],
               on_event: Optional[Callable[[str, str], None]] = None, provider: str = "", model: Optional[str] = None,
-              effort: str = "high", timeout: float = AGENT_TIMEOUT) -> str:
-    """One complete piece of work: the AI looks, listens, decides and edits with the app's tools until it is done."""
+              effort: str = "high", timeout: float = AGENT_TIMEOUT, stop: Optional[threading.Event] = None,
+              web: bool = False, session: Optional[Dict[str, str]] = None) -> str:
+    """One complete piece of work: the AI looks, listens, decides and edits with the app's tools until it is done.
+    `session` ({} for a new chat) lets Claude carry on where the last message ended, with everything it has already
+    seen and heard; it is kept up to date here. `web` allows Claude's own web search."""
     cur = current()
     provider = provider or cur["provider"]
     model = cur["model"] if model is None else model
@@ -761,8 +823,13 @@ def run_agent(system: str, prompt: str, tools: List[Dict[str, Any]], execute: Ca
     note = (f"\n\nYour tools come from the MCP server '{SERVER}' (names may be shown with a prefix such as mcp__{SERVER}__). "
             "They are the only way to reach the footage, the timeline and this computer. Work until the job is complete.")
     bridge = ToolBridge(tools, execute, on_tool=(lambda n: on_event("tool", n)) if on_event else None)
-    reader = _Reader(provider, on_text=(lambda t: on_event("text", t)) if on_event else None)
-    cwd = _workspace()
+    reader = _Reader(provider, on_text=(lambda t: on_event("text", t)) if on_event else None,
+                     on_tool=(lambda n: on_event("tool", n)) if on_event else None)
+    keep = session is not None and provider == "claude"
+    resume = session.get("id", "") if keep else ""
+    if keep and not os.path.isdir(session.get("dir", "")):
+        session["dir"], session["id"], resume = _workspace(), "", ""
+    cwd = session["dir"] if keep else _workspace()
     cmd_bridge = bridge_command()
     try:
         servers = {"mcpServers": {SERVER: {"command": cmd_bridge[0], "args": cmd_bridge[1:], "env": bridge.env()}}}
@@ -771,8 +838,9 @@ def run_agent(system: str, prompt: str, tools: List[Dict[str, Any]], execute: Ca
             _write(cfg, json.dumps(servers))
             _write(sysfile, system + note)
             cmd = [path, "-p", "--output-format", "stream-json", "--verbose", "--mcp-config", cfg, "--strict-mcp-config",
-                   "--tools", "", "--allowedTools", f"mcp__{SERVER}__*", "--permission-mode", "dontAsk", "--setting-sources", "",
-                   "--no-session-persistence", "--system-prompt-file", sysfile, "--effort", effort]
+                   "--tools", "WebSearch" if web else "", "--allowedTools", f"mcp__{SERVER}__*" + (",WebSearch" if web else ""),
+                   "--permission-mode", "dontAsk", "--setting-sources", "", "--system-prompt-file", sysfile, "--effort", effort]
+            cmd += (["--resume", resume] if resume else []) if keep else ["--no-session-persistence"]
             cmd += ["--model", model] if model else []
             stdin = prompt
         elif provider == "chatgpt":
@@ -791,12 +859,28 @@ def run_agent(system: str, prompt: str, tools: List[Dict[str, Any]], execute: Ca
             stdin = json.dumps({"event": "user", "message": {"content": f"{system}{note}\n\n=== YOUR TASK ===\n{prompt}"}}) + "\n"
         env = _env()
         env.update(bridge.env())
-        code, err = _pump(cmd, cwd, stdin, reader, timeout, env)
+        try:
+            code, err = _pump(cmd, cwd, stdin, reader, timeout, env, stop)
+        finally:
+            if keep and reader.session:
+                session["id"] = reader.session
+        if resume and "no conversation found" in f"{reader.error} {err}".lower():
+            session["id"] = ""
+            raise OwnAISessionLost("The earlier chat is gone.")
         _finish(provider, reader, code, err)
         return reader.text.strip()
     finally:
         bridge.close()
-        shutil.rmtree(cwd, ignore_errors=True)
+        if not keep:
+            shutil.rmtree(cwd, ignore_errors=True)
+
+
+def end_session(session: Dict[str, str]) -> None:
+    """A chat is over: its private folder goes away."""
+    folder = session.get("dir", "")
+    if folder and os.path.dirname(folder) == os.path.join(DATA_DIR, "ai-sessions"):
+        shutil.rmtree(folder, ignore_errors=True)
+    session.clear()
 
 
 _CODEX_OFF = [x for f in ("shell_tool", "apps", "plugins", "browser_use", "computer_use") for x in ("--disable", f)]

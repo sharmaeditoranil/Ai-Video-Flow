@@ -40,6 +40,15 @@ jobs:
         shell: bash
         run: |
           echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | "build/dist/AI Video Flow/ai-video-flow-mcp.exe" | grep -q serverInfo
+      - name: AI Chat, own AI and video rendering on Windows
+        shell: bash
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          python -m pip install -q pytest
+          python -m pytest -q tests/test_ai_chat.py tests/test_own_ai.py tests/test_final_render.py tests/test_run_code.py 2>&1 | tee tests.log \
+            || { echo "::warning title=Windows tests::$(grep -E '^(FAILED|ERROR|E  )|passed|failed' tests.log | tail -30 | tr '\n' '|')"; exit 1; }
+          echo "::notice title=Windows tests::$(tail -1 tests.log)"
       - name: Inno Setup installer
         run: |
           choco install innosetup -y --no-progress

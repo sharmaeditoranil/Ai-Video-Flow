@@ -9,7 +9,7 @@ import xml.etree.ElementTree as ET
 from fractions import Fraction
 from unittest.mock import patch
 
-import imageio_ffmpeg
+from packages.ai_engine.audio_io import ffmpeg_path
 
 from packages.core_edius.edius_adapter import EdiusAdapter
 import packages.core_fcp.fcp_adapter  # noqa: F401
@@ -17,7 +17,7 @@ from packages.core_premiere.premiere_adapter import premiere_adapter
 
 fcp = sys.modules["packages.core_fcp.fcp_adapter"]   # the package also exports the adapter under this name
 
-FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
+FFMPEG = ffmpeg_path()
 
 
 def seconds(value: str) -> Fraction:

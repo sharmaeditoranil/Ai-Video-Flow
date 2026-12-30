@@ -28,6 +28,7 @@ import logging
 import hmac
 from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
 from typing import Callable, Dict, Any, List, Optional, Tuple
+from urllib.parse import parse_qs, urlsplit
 
 # Ensure project root is in sys.path
 root_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -53,7 +54,7 @@ PSD_EXTS = {".psd", ".psb"}
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp", ".webp", ".svg"} | PSD_EXTS
 STILL_EXTS = IMAGE_EXTS
 OUTPUT_DIR = os.path.join(os.path.expanduser("~"), "AI-Video-Flow-Output")
-APP_VERSION = "1.1.28"  # launcher only reuses an already-running server with the same version
+APP_VERSION = "1.1.29"  # launcher only reuses an already-running server with the same version
 
 SESSION_TOKEN = os.environ.get("AVF_SESSION_TOKEN", "")
 ALLOWED_HOSTS: set = set()
@@ -345,15 +346,64 @@ def _new_job() -> str:
     return job_id
 
 
-def _log(job_id: str, msg: str, level: str = "normal") -> None:
+class JobStopped(BaseException):
+    """The editor pressed Stop. Not an Exception, so no "skip this clip and go on" on the way swallows it."""
+
+
+_STOP: Dict[str, threading.Event] = {}
+
+
+def _stop_event(job_id: str) -> threading.Event:
+    with JOBS_LOCK:
+        return _STOP.setdefault(job_id, threading.Event())
+
+
+def _check_stop(job_id: str) -> None:
+    stop = _STOP.get(job_id)
+    if stop is not None and stop.is_set():
+        raise JobStopped("Stopped.")
+
+
+def _stoppable(job_id: str, fn: Callable[..., Any], *args: Any) -> Any:
+    """Runs one long piece of analysis so that Stop is noticed at once; an abandoned analysis only reads
+    files and ends by itself."""
+    box: Dict[str, Any] = {}
+
+    def run() -> None:
+        try:
+            box["value"] = fn(*args)
+        except Exception as e:
+            box["error"] = e
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    while worker.is_alive():
+        worker.join(0.2)
+        _check_stop(job_id)
+    if "error" in box:
+        raise box["error"]
+    return box.get("value")
+
+
+def stop_job(job_id: str) -> Dict[str, Any]:
+    """Stop button: the AI program ends at once, everything else at its next step. Nothing already made is removed."""
+    with JOBS_LOCK:
+        if job_id not in JOBS or JOBS[job_id]["status"] != "running":
+            return {"success": False, "error": "This work is already finished."}
+    _stop_event(job_id).set()
+    return {"success": True}
+
+
+def _log(job_id: str, msg: str, level: str = "normal", **extra: Any) -> None:
     with JOBS_LOCK:
         if job_id in JOBS:
-            JOBS[job_id]["logs"].append({"t": time.strftime("%H:%M:%S"), "msg": msg, "level": level})
+            JOBS[job_id]["logs"].append({"t": time.strftime("%H:%M:%S"), "msg": msg, "level": level, **extra})
         else:
             logger.info(f"[{level.upper()}] {msg}")
 
 
 def _progress(job_id: str, pct: int) -> None:
+    _check_stop(job_id)
     with JOBS_LOCK:
         if job_id in JOBS:
             JOBS[job_id]["progress"] = pct
@@ -585,7 +635,7 @@ def render_plans_to_video(job_id: str, plans: Dict[str, Dict[str, Any]], data: D
     results: List[Dict[str, Any]] = []
     for n, (key, plan) in enumerate(todo, 1):
         name = plan.get("sequence_name") or key
-        if plan.get("tracks"):
+        if plan.get("tracks") and not plan.get("film_clips"):
             _log(job_id, f"  {name}: a multi-camera track layout is for the editing program — no finished video.", "info")
             continue
         if float(plan.get("total_duration") or 0) > FINAL_VIDEO_MAX_SECONDS:
@@ -598,6 +648,7 @@ def render_plans_to_video(job_id: str, plans: Dict[str, Dict[str, Any]], data: D
         last = [0]
 
         def progress(pct: int, msg: str, _last=last) -> None:
+            _check_stop(job_id)
             if pct - _last[0] >= 20 or pct >= 100:
                 _last[0] = pct
                 _log(job_id, f"   {msg} · {pct}%", "info")
@@ -1069,8 +1120,65 @@ def _fmt_ts(sec: float) -> str:
     return f"{sec // 3600}:{sec % 3600 // 60:02d}:{sec % 60:02d}" if sec >= 3600 else f"{sec // 60:02d}:{sec % 60:02d}"
 
 
-def longform_job(job_id: str, folder: str, formats: List[str], target_nle: str, mode: str, cut_level: str = "normal", ref_video: str = "", instructions: str = "") -> None:
-    """Podcasts, tutorials and classes: removes silences/dead air, builds a clean edit, shorts or chapters."""
+def _keep_speaker_in_frame(clips: List[Dict[str, Any]]) -> None:
+    """An upright short cut from a wide recording keeps the speaker in the picture: the crop follows the
+    biggest face of each cut and holds still while the face stays about where it was."""
+    try:
+        import cv2
+        from packages.ai_engine.in_clip_trimmer import detect_faces
+    except Exception:
+        return
+    x = None
+    for c in clips:
+        cap = cv2.VideoCapture(c["file_path"])
+        try:
+            cap.set(cv2.CAP_PROP_POS_MSEC, (c["in_seconds"] + c["duration"] / 2) * 1000)
+            ok, frame = cap.read()
+            faces = detect_faces(frame) if ok and frame is not None else []
+        except Exception:
+            faces = []
+        finally:
+            cap.release()
+        if faces:
+            bx, _by, bw, bh = max((f["box"] for f in faces), key=lambda b: b[2] * b[3])
+            seen = min(1.0, max(0.0, bx + bw / 2))
+            if x is None or abs(seen - x) > 0.08:
+                x = seen
+        if x is not None:
+            c["reframe"] = {"x": round(x, 4), "y": 0.5}
+
+
+def _switch_angles(main: List[Dict[str, Any]], others: List[List[Dict[str, Any]]], hold: float = 7.0) -> List[Dict[str, Any]]:
+    """One film out of several cameras: the angle changes at a cut once it was held for `hold` seconds and
+    another camera has the whole moment. The sound always stays the main camera's."""
+    out: List[Dict[str, Any]] = []
+    cam, held = 0, 0.0
+    for c in main:
+        def shot(k: int) -> Optional[Dict[str, Any]]:
+            if k == 0:
+                return c
+            return next((o for o in others[k - 1] if o["timeline_start"] <= c["timeline_start"] + 0.04
+                         and o["timeline_end"] >= c["timeline_end"] - 0.04), None)
+        if held >= hold:
+            turn = [(cam + i) % (len(others) + 1) for i in range(1, len(others) + 1)]
+            nxt = next((k for k in turn if shot(k)), cam)
+            cam, held = nxt, 0.0 if nxt != cam else held
+        pick = shot(cam)
+        if pick is None:
+            cam, held, pick = 0, 0.0, c
+        out.append(c if pick is c else {**pick, "timeline_start": c["timeline_start"], "timeline_end": c["timeline_end"],
+                                        "duration": c["duration"], "sound_file": c["file_path"], "sound_in": c["in_seconds"]})
+        held += c["duration"]
+    return out
+
+
+def longform_job(job_id: str, folder: str, formats: List[str], target_nle: str, mode: str, cut_level: str = "normal", ref_video: str = "", instructions: str = "",
+                 deliver: str = "editor") -> None:
+    """Podcasts, tutorials and classes: removes silences/dead air, builds a clean edit, shorts or chapters.
+    `deliver`: "editor" = timelines in the editing program, "video" = finished MP4s only, "both"."""
+    deliver = deliver if deliver in ("editor", "video", "both") else "editor"
+    if deliver == "video":
+        target_nle = "none"
     try:
         import cv2
         import numpy as np
@@ -1140,7 +1248,7 @@ def longform_job(job_id: str, folder: str, formats: List[str], target_nle: str, 
             cap.release()
             _log(job_id, f"[{i}/{len(videos)}] Listening to {os.path.basename(vp)}…")
             try:
-                y, sr = load_audio(vp, 16000)
+                y, sr = _stoppable(job_id, load_audio, vp, 16000)
             except Exception as e:
                 _log(job_id, f"  Skipped (no readable audio): {e}", "warning")
                 continue
@@ -1191,6 +1299,7 @@ def longform_job(job_id: str, folder: str, formats: List[str], target_nle: str, 
 
         # Other cameras: same cuts, lined up by audio, each on its own track
         extra_tracks: List[List[Dict[str, Any]]] = []
+        sure_tracks: List[List[Dict[str, Any]]] = []      # lined up with certainty: usable as angles in a finished video
         if other_cams:
             ref_env = np.concatenate(env_ref) if env_ref else np.zeros(0)
             for cam, vs in other_cams.items():
@@ -1221,6 +1330,8 @@ def longform_job(job_id: str, folder: str, formats: List[str], target_nle: str, 
                             "duration": round(src_out - src_in, 2),
                         })
                 extra_tracks.append(track)
+                if conf >= 8:
+                    sure_tracks.append(track)
                 sure = "" if conf >= 8 else " · low confidence, please check"
                 _log(job_id, f"  {cam}: synced by audio ({lag:+.2f} s){sure}", "info" if not sure else "warning")
         multicam_tracks = [clean_clips] + extra_tracks if extra_tracks else None
@@ -1229,7 +1340,7 @@ def longform_job(job_id: str, folder: str, formats: List[str], target_nle: str, 
                               "aspect_ratio": "16:9", "fps": fps0, "total_duration": round(timeline_pos, 2),
                               "clip_count": len(clean_clips), "clips": clean_clips}
             if multicam_tracks:
-                plans["clean"].update(tracks=multicam_tracks, multicam=True)
+                plans["clean"].update(tracks=multicam_tracks, multicam=True, film_clips=_switch_angles(clean_clips, sure_tracks))
                 _log(job_id, f"  Clean edit: every camera on its own track (V1–V{len(multicam_tracks)}), cut at the same moments.", "info")
 
         _claim_free_project(job_id, f"{label}: {os.path.basename(folder)}")
@@ -1270,15 +1381,22 @@ def longform_job(job_id: str, folder: str, formats: List[str], target_nle: str, 
                     f = c["out_frame"] - c["in_frame"]
                     scale = f / max(0.01, c["duration"])
                     clips.append({**c, "in_frame": c["in_frame"] + int(off_a * scale), "out_frame": c["in_frame"] + int(off_b * scale),
-                                  "duration": round(b - a, 2)})
+                                  "in_seconds": round(c["in_seconds"] + off_a, 3), "out_seconds": round(c["in_seconds"] + off_b, 3),
+                                  "timeline_start": round(sum(x["duration"] for x in clips), 3), "duration": round(b - a, 3)})
+                    clips[-1]["timeline_end"] = round(clips[-1]["timeline_start"] + clips[-1]["duration"], 3)
+                if not clips:
+                    continue
+                _keep_speaker_in_frame(clips)
                 plans[f"short{n}"] = {"sequence_name": f"0{n + 1}_{label}_Short_{n}_9x16", "aspect_ratio": "9:16 (1080x1920)",
-                                      "fps": fps0, "total_duration": win, "clip_count": len(clips), "clips": clips}
+                                      "fps": fps0, "total_duration": clips[-1]["timeline_end"], "clip_count": len(clips), "clips": clips}
                 _log(job_id, f"Short {n}: {_fmt_ts(start)} – {_fmt_ts(end)} of the clean edit", "info")
         elif "shorts" in formats:
             _log(job_id, "Recording is too short for separate shorts.", "warning")
 
         if not plans:
             raise RuntimeError("Tick at least one timeline to build.")
+        for p in plans.values():
+            p["color_balance"] = "none"       # a talk keeps its natural picture from cut to cut
         _progress(job_id, 80)
 
         os.makedirs(OUTPUT_DIR, exist_ok=True)
@@ -1289,6 +1407,7 @@ def longform_job(job_id: str, folder: str, formats: List[str], target_nle: str, 
             "mode": mode,
             "plans": plans,
             "target_nle": target_nle,
+            "deliver": deliver,
             "audio": "",
             "ref_video": ref_video,
             "ref_lut_path": ref_lut_path,
@@ -1304,6 +1423,16 @@ def longform_job(job_id: str, folder: str, formats: List[str], target_nle: str, 
 
         result = _export_plans(job_id, plans, target_nle, "", markers, project_name=os.path.basename(folder.rstrip("/\\")))
         result["plan_file"] = plan_file
+
+        if deliver in ("video", "both"):      # finished MP4s: the natural picture, the speaker's own sound
+            _progress(job_id, 85)
+            done_videos = render_plans_to_video(job_id, plans, plan_payload)
+            result["final_videos"] = [v["path"] for v in done_videos if v.get("path")]
+            result["final_video_dir"] = final_video_dir(plan_payload["project_name"])
+            for _pf in (plan_file, last_file):
+                with open(_pf, "w", encoding="utf-8") as f:
+                    json.dump(plan_payload, f, indent=2, default=str)
+            _progress(job_id, 100)
         with JOBS_LOCK:
             JOBS[job_id].update(status="done", result=result)
     except Exception as e:
@@ -1526,7 +1655,7 @@ def wedding_job(job_id: str, folder: str, audio_path: str, formats: List[str], t
         analyzed = []
         for i, vp in enumerate(raw_clips, 1):
             try:
-                res = trimmer.analyze_clip(vp)
+                res = _stoppable(job_id, trimmer.analyze_clip, vp)
                 analyzed.append(res)
                 if res.get("is_still") or res.get("is_psd"):
                     _log(job_id, f"[{i}/{len(raw_clips)}] 🎨 {os.path.basename(vp)} → Graphic Layer ({'PSD' if res.get('is_psd') else 'Image'}) · Ready for Motion Graphics")
@@ -1564,7 +1693,7 @@ def wedding_job(job_id: str, folder: str, audio_path: str, formats: List[str], t
             multicam = len(sync_report["cameras"]) > 1
             if multicam:
                 _log(job_id, "Matching the cameras by their sound (songs, speeches, crowd)…", "info")
-                multicam_sync.audio_place_wedding(analyzed, sync_report)
+                _stoppable(job_id, multicam_sync.audio_place_wedding, analyzed, sync_report)
             reordered = 0 if multicam else shot_prep.fix_shoot_order(analyzed)
             if reordered:
                 _log(job_id, f"🔢 {reordered} clips carry the date of the copy, not of the shoot - their file numbers give the order.", "info")
@@ -1594,7 +1723,7 @@ def wedding_job(job_id: str, folder: str, audio_path: str, formats: List[str], t
         if (mode in ("youtube", "music_video") or is_motion_graphics) and videos:
             song = audio_path if (mode == "music_video" and audio_path and os.path.isfile(audio_path)) else None
             _log(job_id, "Syncing clips by their sound" + (" to the song…" if song else "…"), "info")
-            arep = multicam_sync.audio_sync_clips(analyzed, folder, song)
+            arep = _stoppable(job_id, multicam_sync.audio_sync_clips, analyzed, folder, song)
             if arep["mode"] == "song" and arep["synced"]:
                 takes = [c for c in analyzed if c["audio_synced"]]
                 audio_synced_plan = multicam_sync.plan_multicam_tracks(takes, max_gap=None, by="stack")
@@ -1691,7 +1820,7 @@ def wedding_job(job_id: str, folder: str, audio_path: str, formats: List[str], t
         music_info: Optional[Dict[str, Any]] = None
         if audio_path and os.path.isfile(audio_path):
             _log(job_id, f"Analysing music beats: {os.path.basename(audio_path)}", "info")
-            beats = beat_analyzer.analyze_audio(audio_path, 25.0)
+            beats = _stoppable(job_id, beat_analyzer.analyze_audio, audio_path, 25.0)
             beat_times = beats.get("beat_times") or beats.get("beats")
             music_info = beats
             _log(job_id, f"Tempo: {beats.get('bpm') or beats.get('tempo', '?')} BPM, "
@@ -1702,7 +1831,7 @@ def wedding_job(job_id: str, folder: str, audio_path: str, formats: List[str], t
         elif ref_video and os.path.isfile(ref_video):
             try:
                 _log(job_id, f"🎵 Extracting beat rhythm from reference reel: {os.path.basename(ref_video)}", "info")
-                ref_beats = beat_analyzer.analyze_audio(ref_video, 25.0)
+                ref_beats = _stoppable(job_id, beat_analyzer.analyze_audio, ref_video, 25.0)
                 beat_times = ref_beats.get("beat_times") or ref_beats.get("beats")
                 music_info = {"beat_times": beat_times, "downbeat_times": ref_beats.get("downbeat_times"),
                               "drop_times": ref_beats.get("drop_times")}   # rhythm only: the reference's song is not in the edit
@@ -1825,13 +1954,14 @@ def wedding_job(job_id: str, folder: str, audio_path: str, formats: List[str], t
                 p["sequence_name"] = "02_Cinematic_Mood_Montage"
                 plans["teaser"] = p
         elif mode == "custom" or is_motion_graphics:
+            shape = _ad_shape(is_square, instructions)
             if ("highlight" in formats or "teaser" in formats) and "highlight" not in plans:
                 p = story_planner.plan_voiceover_motion_graphics(
                     analyzed, audio_path=audio_path, instructions=instructions,
-                    ref_video_path=ref_video, is_vertical=(not is_square)
+                    ref_video_path=ref_video, is_vertical=shape == "9:16"
                 )
-                p["sequence_name"] = f"01_Custom_Motion_Graphics_{'1x1' if is_square else ('9x16' if (not is_square and 'reel' in instructions.lower()) else '16x9')}"
-                p["aspect_ratio"] = target_aspect
+                p["sequence_name"] = f"01_Custom_Motion_Graphics_{shape.replace(':', 'x')}"
+                p["aspect_ratio"] = target_aspect if shape != "16:9" else "16:9"
                 plans["highlight"] = p
             if "teaser" in formats and "highlight" in formats and "teaser" not in plans:
                 p2 = story_planner.plan_voiceover_motion_graphics(
@@ -2087,7 +2217,15 @@ _DIRECTOR_STEP_LABELS = {
     "director_auto_edit": "Story Director se draft bana raha hoon", "director_people": "Dulha-dulhan aur family dekh raha hoon",
     "director_vows": "Vows aur speech ki lines dekh raha hoon", "run_code": "Apna code chala raha hoon",
     "director_render_video": "Video render kar raha hoon",
+    "director_open_footage": "Footage folder khol raha hoon", "WebSearch": "Internet par dekh raha hoon",
 }
+
+
+def _ad_shape(is_square: bool, instructions: str, short: bool = False) -> str:
+    """The shape of a photo ad: wide, unless the notes ask for a reel; its 30-second short is always upright."""
+    if is_square:
+        return "1:1"
+    return "9:16" if short or re.search(r"reel|short|vertical|upright|9\s*[:x]\s*16", instructions or "", re.I) else "16:9"
 
 
 def _desired_director_formats(
@@ -2116,11 +2254,11 @@ def _desired_director_formats(
         if "full_film" in formats:
             specs.append({"key": "teaser", "name": "02_Cinematic_Mood_Montage", "seconds": 60, "aspect": "16:9", "style": "music_montage"})
     elif mode == "custom" or is_motion_graphics:
-        asp = "1:1" if is_square else ("9:16" if ("reel" in instructions.lower() or "9:16" in instructions.lower() or "short" in instructions.lower()) else "16:9")
+        asp, short_asp = _ad_shape(is_square, instructions), _ad_shape(is_square, instructions, short=True)
         if "highlight" in formats or "teaser" in formats:
             specs.append({"key": "highlight", "name": f"01_Custom_Motion_Graphics_{asp.replace(':', 'x')}", "seconds": 60, "aspect": asp, "style": "custom_motion"})
         if "teaser" in formats and "highlight" in formats:
-            specs.append({"key": "teaser", "name": f"02_Short_Ad_30s_{asp.replace(':', 'x')}", "seconds": 30, "aspect": asp, "style": "custom_motion_short"})
+            specs.append({"key": "teaser", "name": f"02_Short_Ad_30s_{short_asp.replace(':', 'x')}", "seconds": 30, "aspect": short_asp, "style": "custom_motion_short"})
     else:  # wedding
         if "teaser" in formats:
             specs.append({"key": "teaser", "name": "01_Wedding_Teaser", "seconds": 60, "aspect": "16:9", "style": "wedding_teaser"})
@@ -2233,19 +2371,32 @@ def _run_claude_code_director_build(
             on_event=on_event,
             max_steps=100,
             system_extra=DIRECTOR_GUIDE,
+            stop=_stop_event(job_id),
         )
         for line in (reply or "").splitlines():
             if line.strip():
                 _log(job_id, f"🎬 {line.strip()}", "info")
         return built_keys, exported_keys, reply or ""
     except Exception as e:
+        _check_stop(job_id)
         _log(job_id, f"Smart AI Director note: {e} — keeping built cuts & filling any remaining formats automatically.", "warning")
         return built_keys, exported_keys, ""
 
 
-def reedit_timeline_job(job_id: str, prompt: str, target_timeline: str = "all", target_nle: str = "", ref_video_input: str = "") -> None:
+def reedit_timeline_job(job_id: str, prompt: str, target_timeline: str = "all", target_nle: str = "", ref_video_input: str = "",
+                        deliver: str = "") -> None:
     """Smart AI re-edits like a human editor (looks at the footage, the song and the reference, then cuts).
-    Without Smart AI (or if it fails before cutting) the rule-based re-edit below runs instead."""
+    Without Smart AI (or if it fails before cutting) the rule-based re-edit below runs instead.
+    `deliver`: what the Edit page has chosen now ("editor", "video", "both"); "" = as the project was made."""
+    if deliver in ("editor", "video", "both"):
+        if deliver == "video":
+            target_nle = "none"
+        try:
+            path, project = _dir_project()
+            project.update(deliver=deliver, **({"target_nle": target_nle} if target_nle else {}))
+            _save_project_inplace(path, project)
+        except Exception as e:
+            logger.debug(f"Destination of the re-edit not saved: {e}")
     if not cloud_ai_client.get_status().get("available"):
         return _reedit_rules_job(job_id, prompt, target_timeline, target_nle, ref_video_input)
     built = []
@@ -2287,8 +2438,9 @@ def reedit_timeline_job(job_id: str, prompt: str, target_timeline: str = "all", 
         _log(job_id, "🪄 Smart AI Director is taking over the re-edit (looks at footage, song & reference)…", "info")
         _progress(job_id, 5)
         reply = cloud_ai_client.assistant_turn([], request, _assistant_tools(), execute, on_event=on_event,
-                                               max_steps=100, system_extra=DIRECTOR_GUIDE)
+                                               max_steps=100, system_extra=DIRECTOR_GUIDE, stop=_stop_event(job_id))
     except Exception as e:
+        _check_stop(job_id)
         if built:
             _log(job_id, f"Smart AI stopped after cutting: {e}", "warning")
             reply = ""
@@ -2303,18 +2455,20 @@ def reedit_timeline_job(job_id: str, prompt: str, target_timeline: str = "all", 
     for line in (reply or "").splitlines():
         if line.strip():
             _log(job_id, f"💬 {line.strip()}", "info")
+    finished: List[str] = []
     try:
         _, _data = _dir_project()
         if _data.get("deliver") in ("video", "both"):
             done_keys = [k for k, p in (_data.get("plans") or {}).items() if isinstance(p, dict) and p.get("edited_by")]
-            render_plans_to_video(job_id, _data.get("plans") or {}, _data, keys=done_keys or None)
+            finished = [v["path"] for v in render_plans_to_video(job_id, _data.get("plans") or {}, _data, keys=done_keys or None) if v.get("path")]
             _dir_save_project(_data)
     except Exception as e:
         _log(job_id, f"Finished video not rendered: {e}", "warning")
     _progress(job_id, 100)
     _log(job_id, f"🎉 Smart AI Re-Edit Complete! {len(built)} timeline(s) cut and sent.", "info")
     with JOBS_LOCK:
-        JOBS[job_id].update(status="done", result={"reply": reply, "built": built, "reedit_prompt": prompt}, progress=100)
+        JOBS[job_id].update(status="done", result={"reply": reply, "built": built, "reedit_prompt": prompt, "final_videos": finished,
+                                                    "final_video_dir": os.path.dirname(finished[0]) if finished else ""}, progress=100)
 
 
 def _reedit_rules_job(job_id: str, prompt: str, target_timeline: str = "all", target_nle: str = "", ref_video_input: str = "") -> None:
@@ -2336,7 +2490,7 @@ def _reedit_rules_job(job_id: str, prompt: str, target_timeline: str = "all", ta
                 plan_path = plans[0]
 
         if not plan_path:
-            raise RuntimeError("Koi active project plan nahi mila. Pehle 'Build timelines' run karein.")
+            raise RuntimeError("There is no edit yet. Make an edit first, then change it here.")
 
         with open(plan_path, "r", encoding="utf-8") as f:
             data = json.load(f)
@@ -2409,17 +2563,6 @@ def _reedit_rules_job(job_id: str, prompt: str, target_timeline: str = "all", ta
                 except Exception as e:
                     _log(job_id, f"  Letterbox note: {e}", "warning")
 
-            # Markers
-            if any(w in prompt.lower() for w in ["marker", "markers", "beat", "chapter"]):
-                try:
-                    resolve_adapter.add_timeline_marker(25, "Cyan", "Re-Edit Cut", "Smart AI Marker")
-                    _log(job_id, "  📍 DaVinci Resolve: Beat & chapter markers placed on active timeline", "info")
-                except Exception:
-                    pass
-
-            # Audio Ducking
-            if any(w in prompt.lower() for w in ["duck", "audio", "music", "volume", "-18"]):
-                _log(job_id, "  🎵 Fairlight: Music auto-ducking configured (-18dB under ceremony dialogue)", "info")
         _progress(job_id, 45)
 
         # 4. Beat times if song is available or from reference reel
@@ -2427,14 +2570,14 @@ def _reedit_rules_job(job_id: str, prompt: str, target_timeline: str = "all", ta
         music_info = None
         if audio_path and os.path.isfile(audio_path):
             try:
-                beats = beat_analyzer.analyze_audio(audio_path, 25.0)
+                beats = _stoppable(job_id, beat_analyzer.analyze_audio, audio_path, 25.0)
                 beat_times = beats.get("beat_times") or beats.get("beats")
                 music_info = beats
             except Exception:
                 pass
         elif ref_video and os.path.isfile(ref_video):
             try:
-                ref_beats = beat_analyzer.analyze_audio(ref_video, 25.0)
+                ref_beats = _stoppable(job_id, beat_analyzer.analyze_audio, ref_video, 25.0)
                 beat_times = ref_beats.get("beat_times") or ref_beats.get("beats")
                 if beat_times:
                     _log(job_id, f"  🎵 Locked to {len(beat_times)} audio beats from reference reel", "info")
@@ -2443,10 +2586,16 @@ def _reedit_rules_job(job_id: str, prompt: str, target_timeline: str = "all", ta
 
         # 5. Re-plan the targeted sequence(s)
         if not analyzed:
-            raise RuntimeError("Plan file does not contain analyzed clip data to re-cut.")
+            raise RuntimeError("A podcast or class is re-edited by your own AI: connect Claude or another AI in Settings, "
+                               "or make the edit again with the other silence setting." if mode in ("podcast", "tutorial") else
+                               "This project has no analysed clips. Make the edit once more, then re-edit it.")
 
         target_key = (target_timeline or "all").lower()
         updated_plans = {}
+
+        def new_name(key: str, wedding: str) -> str:      # an ad or a music video keeps its own name
+            old = str((plans.get(key) or {}).get("sequence_name") or "")
+            return wedding if mode == "wedding" or not old else re.sub(r"_v2$", "", old) + "_v2"
 
         # Re-cut Teaser
         if target_key in ("all", "teaser") and ("teaser" in plans or mode in ("wedding", "reels")):
@@ -2459,7 +2608,7 @@ def _reedit_rules_job(job_id: str, prompt: str, target_timeline: str = "all", ta
             else:
                 new_teaser = story_planner.plan_teaser(analyzed, target_duration=t_dur, is_vertical=is_vert, instructions=prompt,
                                                        ref_video_path=ref_video, beat_times=beat_times, story_mode=None, music_info=music_info)
-            new_teaser["sequence_name"] = f"01_Wedding_Teaser_v2_{int(t_dur)}s"
+            new_teaser["sequence_name"] = new_name("teaser", f"01_Wedding_Teaser_v2_{int(t_dur)}s")
             if audio_path and os.path.isfile(audio_path) and not new_teaser.get("audio"):
                 new_teaser["audio"] = audio_path
                 if beat_times:
@@ -2479,7 +2628,7 @@ def _reedit_rules_job(job_id: str, prompt: str, target_timeline: str = "all", ta
             else:
                 new_hl = story_planner.plan_highlight(analyzed, beat_times=beat_times, target_duration=h_dur, ref_video_path=ref_video,
                                                       instructions=prompt, story_mode=None, music_info=music_info)
-            new_hl["sequence_name"] = "02_Cinematic_Highlight_v2"
+            new_hl["sequence_name"] = new_name("highlight", "02_Cinematic_Highlight_v2")
             if audio_path and os.path.isfile(audio_path) and not new_hl.get("audio"):
                 new_hl["audio"] = audio_path
                 if beat_times:
@@ -2504,6 +2653,7 @@ def _reedit_rules_job(job_id: str, prompt: str, target_timeline: str = "all", ta
         ts = time.strftime('%Y%m%d_%H%M%S')
         new_plan_file = os.path.join(OUTPUT_DIR, f"{mode}_plan_reedit_{ts}.json")
         saved_payload = {
+            **data,
             "folder": folder,
             "project_name": project_name,
             "audio": audio_path,
@@ -2534,6 +2684,10 @@ def _reedit_rules_job(job_id: str, prompt: str, target_timeline: str = "all", ta
                             look=ref_lut_path or "")
         res["plan_file"] = new_plan_file
         res["reedit_prompt"] = prompt
+        if data.get("deliver") in ("video", "both"):
+            videos = render_plans_to_video(job_id, export_targets, saved_payload)
+            res["final_videos"] = [v["path"] for v in videos if v.get("path")]
+            res["final_video_dir"] = final_video_dir(project_name)
 
         if ref_lut_path and is_resolve and resolve_adapter.is_connected():
             applied = resolve_adapter.apply_lut_to_timeline(ref_lut_path)
@@ -2541,7 +2695,8 @@ def _reedit_rules_job(job_id: str, prompt: str, target_timeline: str = "all", ta
                 _log(job_id, f"  🎨 Applied Reference 3D LUT to {applied} clips in DaVinci Resolve!", "info")
 
         _progress(job_id, 100)
-        _log(job_id, f"🎉 Smart AI Re-Edit Complete! Timelines refreshed in {target_nle.upper()}.", "info")
+        _log(job_id, "🎉 Re-edit complete. " + (f"{len(res['final_videos'])} finished video(s) are in the output folder."
+                                                if target_nle == "none" and res.get("final_videos") else "The new timelines are ready."), "info")
         with JOBS_LOCK:
             JOBS[job_id].update(status="done", result=res, progress=100)
     except Exception as e:
@@ -3074,7 +3229,7 @@ def _dir_project() -> Tuple[str, Dict[str, Any]]:
     info = get_last_plan()
     path = info.get("plan_file") if info.get("has_plan") else None
     if not path:
-        raise RuntimeError("No project yet. Build a first edit from AI Studio (Load footage → Create), then ask again.")
+        raise RuntimeError("No project yet. Make a first edit on the Edit page, then ask again.")
     with open(path, "r", encoding="utf-8") as f:
         return path, json.load(f)
 
@@ -3873,23 +4028,193 @@ def _assistant_tools() -> List[Dict[str, Any]]:
     return tools
 
 
-def assistant_job(job_id: str, text: str) -> None:
+# AI Chat only: the chat can start a project by itself
+OPEN_FOOTAGE_TOOL = {
+    "name": "director_open_footage",
+    "description": "Open a footage folder and make it the active project: every clip is analysed on this computer (sharpness, "
+                   "faces, movement, ritual moment, cameras, sound) so that all other director tools work on it. Use it when no "
+                   "project is open yet or the editor names another folder. The first time takes a while (a few seconds per "
+                   "clip); an already analysed folder opens at once and keeps its timelines. The footage is only read. "
+                   "mode 'podcast' or 'tutorial' (class, lecture) also makes the clean edit without silences right away.",
+    "input_schema": {"type": "object", "properties": {
+        "folder": {"type": "string", "description": "full path of the footage folder"},
+        "song": {"type": "string", "description": "full path of the song (optional)"},
+        "reference_video": {"type": "string", "description": "path or link of a video whose style to match (optional)"},
+        "mode": {"type": "string", "enum": ["wedding", "reels", "youtube", "music_video", "custom", "podcast", "tutorial"],
+                 "default": "wedding", "description": "custom = photos / PSD layers with a voiceover"}},
+        "required": ["folder"]},
+}
+
+CHAT_GUIDE = (
+    "\n\nYOU ARE IN THE APP'S AI CHAT. The editor writes here the way they would in Claude Code and expects the finished work, not advice:\n"
+    "- No project open, or another footage folder named: call director_open_footage first, then look, cut and check as described above. "
+    "If no folder is known at all, ask for it in one line (the folder button under the chat puts its path into the message).\n"
+    "- Before long work say in one short line what you will do. Between steps write short notes on what you see and decide "
+    "(which shot opens the film and why, where the song drops): the editor watches you work and learns from it.\n"
+    "- After building or changing a timeline, render a preview with director_render_video, look at it with director_view_media and fix "
+    "what is weak. The last rendered video plays inside the chat, so finish with one that shows the final cut. When the edit goes to "
+    "'finished video', render that one with quality 'final'.\n"
+    "- A question gets a plain answer without touching the project. A small change (one shot, music lower, a title) changes only that.\n"
+    "- End with a short summary: what you made, how long it is, where it is, and one idea for the next step. Light Markdown is fine."
+)
+
+CHAT_SESSION: Dict[str, str] = {}      # Claude carries on from here: it remembers the frames it has seen
+_CHAT_MEDIA_MAX = 12                   # pictures shown per step
+
+
+def _open_footage(args: Dict[str, Any], job_id: str, target_nle: str, deliver: str) -> Dict[str, Any]:
+    clean = lambda v: os.path.expanduser(str(v or "").strip().strip('"').strip("'"))   # noqa: E731
+    scan = scan_folder(clean(args.get("folder")))
+    if not scan["success"]:
+        raise RuntimeError(scan["error"])
+    folder, song, ref = scan["folder"], clean(args.get("song")), str(args.get("reference_video") or "").strip().strip('"')
+    if song and not os.path.isfile(song):
+        raise RuntimeError(f"Song not found: {song}")
+    mode = str(args.get("mode") or "wedding")
+    try:
+        path, data = _dir_project()
+    except Exception:
+        path, data = "", {}
+    known = {os.path.normpath(c.get("file_path") or "") for c in data.get("analyzed") or []}
+    files = {os.path.normpath(f) for f in scan["videos"] + scan.get("images", [])}
+    if known and os.path.normpath(data.get("folder") or "") == os.path.normpath(folder) and mode == data.get("mode") and not files - known:
+        data.update(audio=song or data.get("audio"), ref_video=ref or data.get("ref_video"), target_nle=target_nle, deliver=deliver)
+        _save_project_inplace(path, data)
+        return {**director_call("director_project_overview", {}, job_id), "note": "This folder was already open; its timelines are kept."}
+    if (free_status(force=True) or {"success": True}).get("success") is False:
+        raise RuntimeError(free_status()["error"] or "Could not check the free plan. Try again.")
+    if free_projects_left() == 0:
+        raise RuntimeError("Today's free projects are used up. They reset at midnight; the Plan page has the unlimited plan.")
+    child = _new_job()
+    with JOBS_LOCK:
+        JOBS[child]["logs"] = JOBS[job_id]["logs"]     # the chat shows what the analysis is doing
+        _STOP[child] = _STOP.setdefault(job_id, threading.Event())
+    try:
+        if mode in ("podcast", "tutorial"):
+            longform_job(child, folder, ["clean"], "none" if deliver == "video" else target_nle, mode, "normal", ref)
+        else:
+            wedding_job(child, folder, song, [], target_nle, mode, ref, "", "free", deliver=deliver)
+        _check_stop(job_id)
+        with JOBS_LOCK:
+            done = JOBS.pop(child)
+    except JobStopped as e:
+        JOBS.pop(child, None)
+        raise RuntimeError(str(e))
+    finally:
+        _STOP.pop(child, None)
+    if done["status"] != "done":
+        raise RuntimeError(done["error"] or "The footage could not be analysed.")
+    if mode not in ("podcast", "tutorial"):
+        return director_call("director_project_overview", {}, job_id)
+    path, data = _dir_project()
+    data["deliver"] = deliver
+    _save_project_inplace(path, data)
+    return {**director_call("director_project_overview", {}, job_id),
+            "note": "The clean edit (silences cut, other cameras synced) is ready as key 'clean'. If a finished video is wanted, "
+                    "make it with director_render_video(key='clean'). Listen to the talk before you cut more."}
+
+
+def _chat_media_dir() -> str:
+    d = os.path.join(OUTPUT_DIR, ".app", "chat-media")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _show_in_chat(job_id: str, name: str, out: Any) -> None:
+    """What the AI looks at (frames) and what it made (videos) appear in the chat."""
+    if not isinstance(out, dict):
+        return
+    if name == "director_render_video" and out.get("path"):
+        _log(job_id, str(out.get("name") or "Video"), "video", path=out["path"])
+        return
+    pictures = [b for b in out.get("_content") or [] if b.get("type") == "image"][:_CHAT_MEDIA_MAX]
+    if not pictures:
+        return
+    import base64
+    import io
+    from PIL import Image
+    paths = []
+    for b in pictures:
+        try:
+            img = Image.open(io.BytesIO(base64.b64decode(b["source"]["data"]))).convert("RGB")
+            img.thumbnail((360, 240))
+            p = os.path.join(_chat_media_dir(), uuid.uuid4().hex[:16] + ".jpg")
+            img.save(p, "JPEG", quality=80)
+            paths.append(p)
+        except Exception as e:
+            logger.debug(f"Chat picture skipped: {e}")
+    if paths:
+        _log(job_id, "", "pictures", paths=paths)
+
+
+def _chat_state(state: Dict[str, Any]) -> str:
+    """What the editor has on screen, so "teaser banao" needs no paths."""
+    info = get_last_plan()
+    line = "none"
+    if info.get("has_plan"):
+        names = ", ".join(f"{t['key']} ({t['duration']:.0f}s)" for t in info.get("timelines") or []) or "no timelines yet"
+        line = f"'{info.get('project_name')}' from {info.get('folder')}, {names}"
+    where = {"resolve": "DaVinci Resolve", "premiere": "Premiere Pro", "edius": "EDIUS", "fcp": "Final Cut Pro",
+             "both": "all editing programs"}.get(state["nle"], state["nle"])
+    goes = {"video": "finished video (no editing program)", "both": f"{where} and a finished video"}.get(state["deliver"], where)
+    picked = "; ".join(f"{k}: {state[k]}" for k in ("folder", "song", "reference", "mode") if state.get(k))
+    return f"[App: open project: {line}. Chosen on the Edit page: {picked or 'nothing'}. Edits go to: {goes}.]"
+
+
+def assistant_job(job_id: str, text: str, state: Optional[Dict[str, Any]] = None) -> None:
+    state = {"nle": "", "deliver": "editor", **(state or {})}
+    state["nle"] = state["nle"] if state["nle"] in ("resolve", "premiere", "edius", "fcp", "both") else "resolve"
+    stop = _stop_event(job_id)
+    run = _assistant_execute(job_id)
+
+    def execute(name: str, args: Dict[str, Any]) -> Any:
+        _check_stop(job_id)
+        if name == OPEN_FOOTAGE_TOOL["name"]:
+            return _open_footage(args, job_id, state["nle"], state["deliver"])
+        out = run(name, args)
+        _show_in_chat(job_id, name, out)
+        return out
+
+    def on_event(kind: str, msg: str) -> None:
+        if kind == "tool":
+            _log(job_id, _DIRECTOR_STEP_LABELS.get(msg) or msg.replace("_", " ").capitalize(), "step")
+        else:
+            _log(job_id, msg, "say")
+
     with ASSISTANT_LOCK:
         mark = len(ASSISTANT_HISTORY)
         try:
+            _check_stop(job_id)
             reply = cloud_ai_client.assistant_turn(
-                ASSISTANT_HISTORY, text, _assistant_tools(), _assistant_execute(job_id),
-                on_event=lambda kind, msg: _log(job_id, f"Running {msg}…" if kind == "tool" else msg, "info"),
+                ASSISTANT_HISTORY, f"{_chat_state(state)}\n\n{text}", [OPEN_FOOTAGE_TOOL, *_assistant_tools()], execute,
+                on_event=on_event,
                 max_steps=100,
-                system_extra=DIRECTOR_GUIDE,
+                system_extra=DIRECTOR_GUIDE + CHAT_GUIDE,
+                stop=stop,
+                session=CHAT_SESSION,
             )
             with JOBS_LOCK:
                 JOBS[job_id].update(status="done", result={"reply": reply}, progress=100)
         except Exception as e:
             # Drop the partial turn so the next message starts from a valid conversation
             del ASSISTANT_HISTORY[mark:]
+            if stop.is_set():
+                ASSISTANT_HISTORY.extend([{"role": "user", "content": text},
+                                          {"role": "assistant", "content": "(The editor stopped me here.)"}])
             with JOBS_LOCK:
                 JOBS[job_id].update(status="error", error=str(e))
+
+
+def reset_chat() -> None:
+    """New chat: the AI starts fresh; the pictures of the old chat are removed (the videos stay in the output folder)."""
+    with ASSISTANT_LOCK:
+        ASSISTANT_HISTORY.clear()
+        own_ai.end_session(CHAT_SESSION)
+        for f in os.listdir(_chat_media_dir()):
+            try:
+                os.remove(os.path.join(_chat_media_dir(), f))
+            except OSError:
+                pass
 
 
 def tool_job(job_id: str, name: str, arguments: Dict[str, Any]) -> None:
@@ -3903,7 +4228,21 @@ def tool_job(job_id: str, name: str, arguments: Dict[str, Any]) -> None:
 
 def start_job(target, *args) -> str:
     job_id = _new_job()
-    threading.Thread(target=target, args=(job_id, *args), daemon=True).start()
+
+    def run() -> None:
+        try:
+            target(job_id, *args)
+        except (Exception, JobStopped) as e:   # a job must never stay "running" on the page
+            if not isinstance(e, JobStopped):
+                logger.error(traceback.format_exc())
+            with JOBS_LOCK:
+                JOBS[job_id].update(status="error", error=str(e) or type(e).__name__)
+        with JOBS_LOCK:
+            stopped = _STOP.pop(job_id, None)
+            if stopped is not None and stopped.is_set() and JOBS[job_id]["status"] == "error":
+                JOBS[job_id].update(stopped=True, error="Stopped.")
+
+    threading.Thread(target=run, daemon=True).start()
     return job_id
 
 
@@ -3944,15 +4283,61 @@ class AppRequestHandler(SimpleHTTPRequestHandler):
         if not self.path.startswith("/api/") or self.path == "/api/version":
             return True
         host_ok = (self.headers.get("Host") or "") in ALLOWED_HOSTS
-        token_ok = bool(SESSION_TOKEN) and hmac.compare_digest(self.headers.get("X-AVF-Token") or "", SESSION_TOKEN)
+        given = self.headers.get("X-AVF-Token") or ""
+        if self.path.startswith("/api/media?"):      # <img> and <video> cannot send a header
+            given = (parse_qs(urlsplit(self.path).query).get("t") or [""])[0]
+        token_ok = bool(SESSION_TOKEN) and hmac.compare_digest(given.encode(), SESSION_TOKEN.encode())
         if host_ok and token_ok:
             return True
         self._json({"error": "Forbidden"}, 403)
         return False
 
+    def _media(self) -> None:
+        """A picture or video of the output folder, in parts when the player asks for them (seeking)."""
+        path = os.path.realpath((parse_qs(urlsplit(self.path).query).get("p") or [""])[0])
+        kind = {".jpg": "image/jpeg", ".png": "image/png", ".mp4": "video/mp4", ".mov": "video/quicktime"}.get(os.path.splitext(path)[1].lower())
+        if not kind or not path.startswith(os.path.realpath(OUTPUT_DIR) + os.sep) or not os.path.isfile(path):
+            self._json({"error": "Not found"}, 404)
+            return
+        size = os.path.getsize(path)
+        m = re.fullmatch(r"bytes=(\d*)-(\d*)", self.headers.get("Range") or "")
+        first, last = 0, size - 1
+        if m and (m.group(1) or m.group(2)):
+            first = int(m.group(1)) if m.group(1) else max(0, size - int(m.group(2)))
+            last = min(size - 1, int(m.group(2))) if m.group(1) and m.group(2) else size - 1
+            if first > last:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+        self.send_response(206 if m else 200)
+        self.send_header("Content-Type", kind)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(last - first + 1))
+        if m:
+            self.send_header("Content-Range", f"bytes {first}-{last}/{size}")
+        self.end_headers()
+        try:
+            with open(path, "rb") as f:
+                f.seek(first)
+                left = last - first + 1
+                while left > 0:
+                    part = f.read(min(1 << 18, left))
+                    if not part:
+                        break
+                    self.wfile.write(part)
+                    left -= len(part)
+        except (BrokenPipeError, ConnectionError):
+            pass    # the player closed or jumped
+
     def do_GET(self):
         if not self._authorized():
             return
+        if self.path.startswith("/api/media?"):
+            self._media()
+            return
+
         if self.path == "/api/last-plan":
             self._json(get_last_plan())
             return
@@ -3971,7 +4356,7 @@ class AppRequestHandler(SimpleHTTPRequestHandler):
                 "premiere": premiere_adapter.get_status(),
                 "edius": edius_adapter.get_status(),
                 "fcp": fcp_adapter.get_status(),
-                "hyperframes": hyperframes_service.is_available(),
+                "hyperframes": hyperframes_service.is_available(wait=False),
                 "claude": ConnectAllEngine(root_dir).check_status()
             })
             return
@@ -4160,7 +4545,8 @@ class AppRequestHandler(SimpleHTTPRequestHandler):
             instructions = (data.get("instructions") or "").strip()
             tier = (data.get("tier") or "free").strip().lower()
             if mode in ("podcast", "tutorial"):
-                job_id = start_job(longform_job, data.get("folder", ""), formats, target_nle, mode, data.get("cut_level") or "normal", ref_video, instructions)
+                job_id = start_job(longform_job, data.get("folder", ""), formats, target_nle, mode, data.get("cut_level") or "normal", ref_video, instructions,
+                                   str(data.get("deliver") or "editor"))
                 self._json({"success": True, "job_id": job_id})
                 return
             job_id = start_job(wedding_job, data.get("folder", ""), (data.get("audio") or "").strip(), formats, target_nle, mode, ref_video,
@@ -4195,9 +4581,9 @@ class AppRequestHandler(SimpleHTTPRequestHandler):
             target_nle = (data.get("target_nle") or "").strip()
             ref_video = (data.get("ref_video") or "").strip()
             if not prompt and not ref_video:
-                self._json({"success": False, "error": "Re-Edit prompt ya reference video likhiye."}, 400)
+                self._json({"success": False, "error": "Write what should change, or choose a reference video."}, 400)
             else:
-                job_id = start_job(reedit_timeline_job, prompt, timeline, target_nle, ref_video)
+                job_id = start_job(reedit_timeline_job, prompt, timeline, target_nle, ref_video, str(data.get("deliver") or ""))
                 self._json({"success": True, "job_id": job_id})
 
         elif self.path == "/api/license/status":
@@ -4232,7 +4618,8 @@ class AppRequestHandler(SimpleHTTPRequestHandler):
             elif not text:
                 self._json({"success": False, "error": "Type a message first."}, 400)
             else:
-                self._json({"success": True, "job_id": start_job(assistant_job, text[:4000])})
+                state = {k: str(data.get(k) or "")[:2000] for k in ("nle", "deliver", "folder", "song", "reference", "mode")}
+                self._json({"success": True, "job_id": start_job(assistant_job, text[:30000], state)})
 
         elif self.path.startswith("/api/own-ai/"):
             action = self.path.rsplit("/", 1)[-1]
@@ -4250,15 +4637,17 @@ class AppRequestHandler(SimpleHTTPRequestHandler):
                 else:
                     raise own_ai.OwnAIError("Unknown request.")
                 if action in ("connect", "disconnect") and out.get("success"):
-                    ASSISTANT_HISTORY.clear()   # a chat belongs to the AI that wrote it
+                    reset_chat()   # a chat belongs to the AI that wrote it
                 self._json(out)
             except (own_ai.OwnAIError, OSError) as e:
                 self._json({"success": False, "error": str(e)}, 400)
 
         elif self.path == "/api/assistant/reset":
-            with ASSISTANT_LOCK:
-                ASSISTANT_HISTORY.clear()
+            reset_chat()
             self._json({"success": True})
+
+        elif self.path == "/api/job/stop":
+            self._json(stop_job(str(data.get("job_id") or "")))
 
         elif self.path == "/api/tool":
             job_id = start_job(tool_job, data.get("name", ""), data.get("arguments") or {})
@@ -4278,10 +4667,14 @@ class AppRequestHandler(SimpleHTTPRequestHandler):
             path = data.get("path") or OUTPUT_DIR
             os.makedirs(path, exist_ok=True) if path == OUTPUT_DIR else None
             if os.path.exists(path):
+                single = os.path.isfile(path)     # a file is shown in its folder, not opened
                 if platform.system() == "Darwin":
-                    subprocess.Popen(["open", path])
+                    subprocess.Popen(["open", "-R", path] if single else ["open", path])
                 elif platform.system() == "Windows":
-                    os.startfile(path)  # type: ignore[attr-defined]
+                    if single:
+                        subprocess.Popen(f'explorer /select,"{os.path.normpath(path)}"')
+                    else:
+                        os.startfile(path)  # type: ignore[attr-defined]
                 else:
                     subprocess.Popen(["xdg-open", path])
                 self._json({"success": True})

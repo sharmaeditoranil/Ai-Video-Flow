@@ -28,7 +28,7 @@ class TestSmartAIDirectorUpgrade(unittest.TestCase):
         job_id = backend._new_job()
         specs = [{"key": "teaser", "name": "01_Wedding_Teaser", "seconds": 60, "aspect": "16:9", "style": "wedding_teaser"}]
 
-        def fake_turn(history, user_text, tools, execute, on_event=None, max_steps=100, system_extra=""):
+        def fake_turn(history, user_text, tools, execute, on_event=None, max_steps=100, system_extra="", stop=None):
             self.assertEqual(max_steps, 100)
             self.assertIn("Claude-Code", user_text)
             self.assertIn("director_view_clips", user_text)

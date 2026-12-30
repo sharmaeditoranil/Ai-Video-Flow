@@ -168,6 +168,7 @@ details[open] > summary::after { transform: rotate(225deg) translate(-2px, -2px)
 .prog-status { font-weight: 600; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
 .prog-percent { font-variant-numeric: tabular-nums; color: var(--cream); font-weight: 600; }
 .progress-track { height: 4px; border-radius: 2px; background: #2a2a30; overflow: hidden; }
+#btn-stop { justify-self: end; float: right; margin-top: 8px; }
 .progress-track .bar { height: 100%; width: 0; background: var(--cream); border-radius: 2px; transition: width .5s var(--ease); }
 .prog-steps { list-style: none; display: grid; gap: 7px; font-size: 13px; color: var(--faint); }
 .prog-steps li { display: flex; align-items: center; gap: 10px; }
@@ -211,6 +212,33 @@ details[open] > summary::after { transform: rotate(225deg) translate(-2px, -2px)
 .chips { display: flex; flex-wrap: wrap; gap: 8px; }
 .chip { border: 1px solid var(--line-2); background: none; border-radius: 16px; padding: 6px 13px; font-size: 13px; color: var(--muted); text-align: left; }
 .chip:hover { color: var(--text); border-color: var(--faint); }
+.msg.bot > * + *, .msg.note > * + * { margin-top: 8px; }
+.msg.bot, .msg.note { white-space: normal; }
+.msg.note { max-width: 92%; padding: 2px 4px; align-self: flex-start; color: var(--text); }
+.msg h3 { font-size: 14px; font-weight: 600; }
+.msg ul, .msg ol { padding-left: 20px; display: grid; gap: 3px; }
+.msg code { background: var(--field); padding: 1px 5px; border-radius: 5px; }
+.msg pre { background: var(--field); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; overflow-x: auto; font: 12px/1.5 ui-monospace, "SF Mono", Consolas, monospace; }
+.msg table { border-collapse: collapse; display: block; overflow-x: auto; font-size: 13px; }
+.msg th, .msg td { text-align: left; padding: 5px 12px 5px 0; border-bottom: 1px solid var(--line); vertical-align: top; }
+.msg th { color: var(--muted); font-weight: 500; }
+.work { align-self: stretch; padding: 2px 4px; font-size: 13px; color: var(--muted); }
+.work-now { display: flex; align-items: center; gap: 9px; min-width: 0; }
+.work-now span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.work-now small { color: var(--faint); font-variant-numeric: tabular-nums; }
+.work .dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--gold); animation: breathe 1.4s ease-in-out infinite; }
+.work.over .dot { background: var(--line-2); animation: none; }
+@keyframes breathe { 50% { opacity: .25; } }
+@media (prefers-reduced-motion: reduce) { .work .dot { animation: none; } }
+.work-more { margin: 4px 0 0 17px; }
+.work-more > summary { color: var(--faint); width: fit-content; gap: 8px; }
+.work-log { margin-top: 6px; max-height: 240px; overflow-y: auto; font-size: 12px; line-height: 1.6; background: var(--field); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; overflow-wrap: anywhere; user-select: text; }
+.line.step { color: var(--text); }
+.strip { flex: none; display: flex; gap: 6px; overflow-x: auto; padding-bottom: 4px; scrollbar-width: thin; }
+.strip img { flex: none; height: 92px; border-radius: 6px; background: var(--field); }
+.chat-video { flex: none; align-self: flex-start; max-width: 82%; border: 1px solid var(--line); border-radius: 12px; overflow: hidden; background: #000; }
+.chat-video video { display: block; max-width: 100%; max-height: 420px; }
+.chat-video figcaption { display: flex; justify-content: space-between; align-items: center; gap: 16px; padding: 8px 14px; font-size: 13px; background: var(--panel); }
 .chat-input { display: flex; align-items: flex-end; gap: 6px; padding: 7px; border: 1px solid var(--line-2); border-radius: 12px; background: var(--field); }
 .chat-input:focus-within { border-color: var(--gold); }
 .chat-input textarea { flex: 1; border: 0; background: none; padding: 8px 4px; resize: none; max-height: 160px; field-sizing: content; }

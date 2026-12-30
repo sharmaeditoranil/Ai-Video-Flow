@@ -59,7 +59,7 @@ def _urlopen(url_or_req, timeout=20):
                 pass
         raise
 
-APP_VERSION = "1.1.28"
+APP_VERSION = "1.1.29"
 SERVER_URL = os.environ.get("AVF_SERVER_URL", "https://license.aivideoflow.in/index.php").rstrip("/")
 RELEASES_PAGE = "https://github.com/sharmaeditoranil/Ai-Video-Flow/releases/latest"
 RELEASES_API = "https://api.github.com/repos/sharmaeditoranil/Ai-Video-Flow/releases/latest"
@@ -229,7 +229,8 @@ class LicenseManager:
         """Re-validates the license online (status, credits, expiry)."""
         if not self._license_key:
             return {"success": False, "error": "No license on this computer."}
-        status, data = self._post("/api/v1/license/refresh", {"license_key": self._license_key, "machine_id": self.machine_id})
+        status, data = self._post("/api/v1/license/refresh", {
+            "license_key": self._license_key, "machine_id": self.machine_id, "app_version": APP_VERSION})
         with self._lock:
             if status == 200 and data.get("success"):
                 self._store(self._license_key, data.get("token", ""), data.get("signature", ""))

@@ -4,6 +4,7 @@ name: Build Apps
 #   Windows  -> AI-Video-Flow-Windows-Setup.exe
 #   macOS    -> AI-Video-Flow-Mac-arm64.dmg (Apple Silicon) and AI-Video-Flow-Mac-x86_64.dmg (Intel)
 # Run manually from the Actions tab, or push a tag like v1.1.0 to also publish a GitHub Release.
+# A tag that ends in -arm builds only the Apple Silicon app (when GitHub had no such Mac free the first time).
 on:
   workflow_dispatch:
   push:
@@ -14,6 +15,7 @@ permissions:
 
 jobs:
   windows:
+    if: ${{ !endsWith(github.ref_name, '-arm') }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -68,7 +70,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [macos-latest, macos-15-intel]
+        runner: ${{ fromJSON(endsWith(github.ref_name, '-arm') && '["macos-15"]' || '["macos-15", "macos-15-intel"]') }}
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4

@@ -17,6 +17,14 @@ fi
 "$VENV/bin/pip" install --upgrade pip --quiet
 "$VENV/bin/pip" install -r requirements.txt -r packaging/requirements-build.txt --quiet
 
+# pip takes the numpy and scipy made for the macOS of this computer; older Macs need the ones made for macOS 12
+rm -rf build/older && mkdir -p build/older
+for LIB in numpy scipy; do
+    "$VENV/bin/pip" download --quiet --no-deps --only-binary=:all: --platform "macosx_12_0_$ARCH" -d build/older \
+        "$LIB==$("$VENV/bin/python" -c "import importlib.metadata as m; print(m.version('$LIB'))")"
+done
+"$VENV/bin/pip" install --quiet --no-deps --force-reinstall build/older/*.whl
+
 echo "      Signing the Premiere Pro bridge..."
 "$VENV/bin/python" packaging/sign_premiere_bridge.py
 
@@ -27,6 +35,9 @@ rm -rf build/work "build/dist/AI Video Flow" "build/dist/AI Video Flow.app"
 
 APP="build/dist/AI Video Flow.app"
 codesign --force --deep --sign - "$APP"
+
+echo "      Every part runs on the oldest macOS that the app promises..."
+"$VENV/bin/python" packaging/check_oldest_macos.py "$APP"
 
 echo "[3/4] Smoke test: MCP helper answers initialize..."
 echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \

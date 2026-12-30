@@ -1,11 +1,9 @@
 numpy>=1.24.0
-# Mac: newer OpenCV is built for macOS 15 only; Intel Macs often stop at macOS 13
+# Mac: 4.10 is the last OpenCV for macOS 12 (many Intel Macs stop at 12 or 13)
 opencv-python-headless>=4.8.0; sys_platform != "darwin"
-opencv-python-headless>=4.8.0,<5.1; sys_platform == "darwin" and platform_machine == "arm64"
-opencv-python-headless>=4.8.0,<4.13; sys_platform == "darwin" and platform_machine == "x86_64"
+opencv-python-headless>=4.8.0,<4.11; sys_platform == "darwin"
 # scenedetect brings the other OpenCV package along: both must be the same version
-opencv-python>=4.8.0,<5.1; sys_platform == "darwin" and platform_machine == "arm64"
-opencv-python>=4.8.0,<4.13; sys_platform == "darwin" and platform_machine == "x86_64"
+opencv-python>=4.8.0,<4.11; sys_platform == "darwin"
 Pillow>=10
 librosa>=0.10.0
 soundfile>=0.12.1

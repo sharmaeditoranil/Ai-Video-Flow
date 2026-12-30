@@ -41,8 +41,9 @@ echo "      Every part runs on the oldest macOS that the app promises..."
 
 echo "[3/4] Smoke test: MCP helper answers initialize..."
 echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
-    | "$APP/Contents/MacOS/ai-video-flow-mcp" 2>/dev/null | grep -q '"serverInfo"' \
-    && echo "      MCP helper OK" || { echo "      MCP helper FAILED"; exit 1; }
+    | "$APP/Contents/MacOS/ai-video-flow-mcp" > build/smoke.log 2>&1 || true
+grep -q '"serverInfo"' build/smoke.log \
+    && echo "      MCP helper OK" || { tail -12 build/smoke.log; echo "      MCP helper FAILED"; exit 1; }
 
 echo "      Self-test: the finished app makes real films with its own parts..."
 "$APP/Contents/MacOS/ai-video-flow-mcp" --self-test > build/self-test.log 2>&1 \

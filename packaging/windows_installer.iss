@@ -19,6 +19,8 @@ OutputDir=..\dist
 OutputBaseFilename=AI-Video-Flow-Windows-Setup
 SetupIconFile=..\assets\icon.ico
 UninstallDisplayIcon={app}\{#AppExe}
+; Windows looks at the icons again after an update instead of showing the one it remembers
+ChangesAssociations=yes
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
@@ -32,12 +34,14 @@ Name: "desktopicon"; Description: "Create a &Desktop shortcut"; GroupDescription
 [Files]
 Source: "..\build\dist\AI Video Flow\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
+; The shortcuts take the icon from a file of its own: a new name is never in the icon memory of Windows
+Source: "..\assets\icon.ico"; DestDir: "{app}"; DestName: "AI Video Flow Rounded.ico"; Flags: ignoreversion
 Source: "INSTALL_GUIDE.txt"; DestDir: "{app}"; DestName: "Install Guide.txt"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExe}"
+Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExe}"; IconFilename: "{app}\AI Video Flow Rounded.ico"
 Name: "{group}\Uninstall {#AppName}"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopicon
+Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; IconFilename: "{app}\AI Video Flow Rounded.ico"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "Launch {#AppName}"; Flags: nowait postinstall skipifsilent

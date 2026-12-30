@@ -6,6 +6,7 @@
 # Build:  pyinstaller --noconfirm packaging/ai_video_flow.spec
 
 import os
+import platform
 import sys
 from PyInstaller.utils.hooks import collect_all, collect_submodules
 
@@ -94,7 +95,7 @@ if IS_MAC:
             "CFBundleDisplayName": "AI Video Flow",
             "CFBundleShortVersionString": VERSION,
             "CFBundleVersion": VERSION,
-            "LSMinimumSystemVersion": "12.0",
+            "LSMinimumSystemVersion": "12.3" if platform.machine() == "arm64" else "12.0",
             "NSHighResolutionCapable": True,
             "NSAppleEventsUsageDescription": "AI Video Flow uses this to let you choose footage folders and to open your finished timelines in your editing program.",
             "NSDesktopFolderUsageDescription": "AI Video Flow reads your footage folders.",

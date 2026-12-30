@@ -1,5 +1,11 @@
 numpy>=1.24.0
-opencv-python-headless>=4.8.0
+# Mac: newer OpenCV is built for macOS 15 only; Intel Macs often stop at macOS 13
+opencv-python-headless>=4.8.0; sys_platform != "darwin"
+opencv-python-headless>=4.8.0,<5.1; sys_platform == "darwin" and platform_machine == "arm64"
+opencv-python-headless>=4.8.0,<4.13; sys_platform == "darwin" and platform_machine == "x86_64"
+# scenedetect brings the other OpenCV package along: both must be the same version
+opencv-python>=4.8.0,<5.1; sys_platform == "darwin" and platform_machine == "arm64"
+opencv-python>=4.8.0,<4.13; sys_platform == "darwin" and platform_machine == "x86_64"
 Pillow>=10
 librosa>=0.10.0
 soundfile>=0.12.1
@@ -7,7 +13,9 @@ scipy>=1.10.0
 opentimelineio>=0.16.0
 scenedetect>=0.6.2
 anthropic>=1.0
-cryptography>=42
+cryptography>=42; sys_platform != "darwin" or platform_machine != "x86_64"
+# Intel Macs: newer cryptography has no x86_64 wheel; built on the spot it needs an OpenSSL the app does not carry
+cryptography>=42,<49; sys_platform == "darwin" and platform_machine == "x86_64"
 imageio-ffmpeg>=0.5
 # Reference video from a link (Instagram, Facebook, YouTube…)
 yt-dlp>=2026.10

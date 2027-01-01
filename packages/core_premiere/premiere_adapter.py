@@ -547,7 +547,7 @@ class PremiereAdapter:
             # Premiere was opened before the bridge was installed: it loads the bridge on its next start
             message = "Close Premiere Pro (save your work) and open it again - needed only once for AI Video Flow."
             if not on_wait:
-                return {"success": False, "restart_needed": True, "error": message + " Then press 'Send again'."}
+                return {"success": False, "restart_needed": True, "error": message + " Then press 'Open again in editor'."}
             on_wait(message + " The timelines are sent as soon as Premiere is back.")
             wait = 300.0
         elif not was_running:

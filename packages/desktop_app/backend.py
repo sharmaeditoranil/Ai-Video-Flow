@@ -54,7 +54,7 @@ PSD_EXTS = {".psd", ".psb"}
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp", ".webp", ".svg"} | PSD_EXTS
 STILL_EXTS = IMAGE_EXTS
 OUTPUT_DIR = os.path.join(os.path.expanduser("~"), "AI-Video-Flow-Output")
-APP_VERSION = "1.1.30"  # launcher only reuses an already-running server with the same version
+APP_VERSION = "1.1.31"  # launcher only reuses an already-running server with the same version
 
 SESSION_TOKEN = os.environ.get("AVF_SESSION_TOKEN", "")
 ALLOWED_HOSTS: set = set()
@@ -102,10 +102,77 @@ def price_from() -> Dict[str, int]:
 
 def license_status() -> Dict[str, Any]:
     fs = free_status()
-    return {**license_manager.get_status(),
+    st = license_manager.get_status()
+    # length of the plan that was bought, for "212 of 365 days"; 0 when the price list does not have it any more
+    days = next((int(p.get("validity_days") or 0) for p in _cached_plans().get("plans") or [] if p.get("name") == st["plan_name"]), 0)
+    return {**st, "plan_days": days,
             "free_left_today": int(fs["left"]) if fs and fs.get("success") else None,
             "free_limit": int(fs["limit"]) if fs and fs.get("success") else free_daily_limit(),
             "free_offline": bool(fs and not fs.get("success")), "price_from": price_from()}
+
+
+def my_work(recent: int = 5) -> Dict[str, Any]:
+    """My Profile: what was made on this computer, counted from the output folder. Nothing is sent anywhere."""
+    import glob
+    edits = sorted(((os.path.getmtime(p), p) for p in glob.glob(os.path.join(OUTPUT_DIR, "*_plan_*.json"))), reverse=True)
+    month = time.strftime("%Y%m")
+    videos = glob.glob(os.path.join(glob.escape(os.path.join(OUTPUT_DIR, FINAL_VIDEO_DIR)), "**", "*.mp4"), recursive=True)
+    rows = []
+    for t, p in edits[:recent]:
+        try:
+            with open(p, encoding="utf-8") as f:
+                d = json.load(f)
+            rows.append({"name": str(d.get("project_name") or os.path.basename(str(d.get("folder") or "").rstrip("/\\")) or "Project")[:80],
+                         "mode": str(d.get("mode") or "wedding"), "timelines": len(d.get("plans") or {}), "at": int(t)})
+        except (OSError, ValueError, AttributeError):
+            continue
+    return {"success": True, "edits": len(edits), "videos": len(videos), "recent": rows,
+            "this_month": sum(time.strftime("%Y%m", time.localtime(t)) == month for t, _ in edits)}
+
+
+PROFILE_FIELDS = {"name": 60, "studio": 80, "email": 120, "phone": 20, "city": 60}
+
+
+def _profile_file() -> str:
+    from packages.ai_engine import own_ai
+    return os.path.join(own_ai.DATA_DIR, "profile.json")
+
+
+def load_profile() -> Dict[str, str]:
+    """What the editor wrote about themself. Kept on this computer only; the license keeps the details of the purchase."""
+    try:
+        with open(_profile_file(), encoding="utf-8") as f:
+            d = json.load(f)
+        return {k: str(d.get(k) or "") for k in (*PROFILE_FIELDS, "photo")}
+    except (OSError, ValueError, AttributeError):
+        return {k: "" for k in (*PROFILE_FIELDS, "photo")}
+
+
+def save_profile(data: Dict[str, Any]) -> Dict[str, Any]:
+    me = load_profile()
+    for k, size in PROFILE_FIELDS.items():
+        if k in data:
+            me[k] = " ".join(str(data[k] or "").split())
+            if len(me[k]) > size:
+                return {"success": False, "field": k, "error": f"Please use at most {size} characters."}
+    if me["email"] and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s.]{2,}", me["email"]):
+        return {"success": False, "field": "email", "error": "This email address is not complete."}
+    if me["phone"] and not (re.fullmatch(r"\+?[\d ()-]+", me["phone"]) and 7 <= len(re.sub(r"\D", "", me["phone"])) <= 15):
+        return {"success": False, "field": "phone", "error": "Please check the mobile number."}
+    if "photo" in data:
+        photo = str(data["photo"] or "")
+        if photo and not (len(photo) < 400_000 and re.fullmatch(r"data:image/(?:png|jpeg);base64,[A-Za-z0-9+/=]+", photo)):
+            return {"success": False, "field": "photo", "error": "This picture cannot be used. Please choose a JPG or PNG."}
+        me["photo"] = photo
+    path = _profile_file()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(me, f, ensure_ascii=False)
+        os.replace(path + ".tmp", path)
+    except OSError as e:
+        return {"success": False, "error": f"Your profile could not be saved: {e}"}
+    return {"success": True, "me": me}
 
 
 _FREE_CACHE: Dict[str, Any] = {"t": 0.0, "data": None}
@@ -894,6 +961,7 @@ def _export_plans(job_id: str, plans: Dict[str, Dict[str, Any]], target_nle: str
                 prepare_plan_for_editors(_plan, job_id=job_id)
         except Exception as e:
             _log(job_id, f"Slow / fast motion could not be pre-rendered ({e}); those cuts play at normal speed.", "warning")
+    next_step = ""      # what is left for the editor to do when the timelines did not open by themselves
     # DaVinci Resolve: live Media Pool import + timelines
     created_resolve = []
     resolve_by_menu: Dict[str, Any] = {}
@@ -927,6 +995,9 @@ def _export_plans(job_id: str, plans: Dict[str, Dict[str, Any]], target_nle: str
             if target_nle == "resolve" or resolve_adapter.is_running():
                 resolve_by_menu = _resolve_press(resolve_by_menu, lambda m, lv: _log(job_id, "  " + m, lv))
             _log(job_id, "  " + resolve_by_menu["message"], "info" if resolve_by_menu.get("success") else "warning")
+            if target_nle == "resolve" and not resolve_by_menu.get("sent"):
+                next_step = ("In DaVinci use Workspace > Scripts > AI Video Flow." if resolve_by_menu.get("can_press")
+                             else "In DaVinci use File > Import > Timeline.")
 
     # Adobe Premiere Pro: FCP XML
     created_premiere = []
@@ -948,6 +1019,7 @@ def _export_plans(job_id: str, plans: Dict[str, Dict[str, Any]], target_nle: str
             if opened.get("success"):
                 _log(job_id, f"  🚀 {opened['message']}", "info")
             else:
+                next_step = f"Premiere Pro: {opened.get('error')}" if target_nle == "premiere" else ""
                 _log(job_id, f"  Premiere Pro: {opened.get('error')} The XML files are in {os.path.dirname(created_premiere[0])}.", "warning")
 
     # Grass Valley EDIUS: FCP XML + CMX 3600 EDL + Live Dongle-Safe Auto-Import
@@ -983,6 +1055,10 @@ def _export_plans(job_id: str, plans: Dict[str, Dict[str, Any]], target_nle: str
                     _log(job_id, f"  🚀 {sent['message']}", "info")
                 elif sent.get("message"):
                     _log(job_id, f"  🟡 EDIUS: {sent['message']}", "warning" if sent.get("needs_admin") else "info")
+                if target_nle == "edius" and not sent.get("sent"):
+                    next_step = ("EDIUS runs on Windows: take the folder there and use File > Import Project > FCP XML."
+                                 if platform.system() != "Windows" else "Open your project in EDIUS and they come in."
+                                 if sent.get("needs_project") else "Open Details to see what EDIUS needs.")
                 if sent.get("needs_project"):
                     _edius_send_when_ready(job_id, created_edius, created_edius_edls)
                 if sent.get("manual_needed") and target_nle == "edius" and platform.system() == "Darwin":
@@ -998,6 +1074,8 @@ def _export_plans(job_id: str, plans: Dict[str, Dict[str, Any]], target_nle: str
             if target_nle == "fcp" or fcp_adapter.is_running():
                 _log(job_id, "Opening Final Cut Pro…", "info")
                 made = fcp_adapter.open_timelines(made)
+        if target_nle == "fcp" and not made.get("success"):
+            next_step = f"Final Cut Pro: {made.get('error')}"
         _log(job_id, "  " + (made.get("message") or made.get("error") or f"Final Cut Pro file ready: {made.get('path')}"),
              "info" if made.get("success") else "warning")
 
@@ -1015,7 +1093,7 @@ def _export_plans(job_id: str, plans: Dict[str, Dict[str, Any]], target_nle: str
         summary.append(f"{len(created_edius)} XML/EDLs for Grass Valley EDIUS")
     _log(job_id, f"Done! Created {' & '.join(summary)}." if summary else "Analysis complete. Plan file is ready.", "info")
     return {"timelines_created": created_resolve, "resolve_files": resolve_by_menu.get("files") or [], "premiere_xmls": created_premiere, "edius_xmls": created_edius, "edius_edls": created_edius_edls,
-            "fcp_files": created_fcp, "plans": plans}
+            "fcp_files": created_fcp, "next_step": next_step, "plans": plans}
 
 
 LAST_PREMIERE = "last_premiere.json"
@@ -1069,7 +1147,7 @@ def send_to_premiere() -> Dict[str, Any]:
         with open(os.path.join(OUTPUT_DIR, LAST_PREMIERE), encoding="utf-8") as f:
             last = json.load(f)
     except (OSError, ValueError):
-        return {"success": False, "error": "No Premiere Pro timelines yet. Build timelines with Premiere Pro selected first."}
+        return {"success": False, "error": "No Premiere Pro timelines yet. Choose Premiere Pro and press Make my edit first."}
     return premiere_adapter.open_timelines(last.get("xmls") or [], project_name=last.get("project_name") or "AI_Video_Flow")
 
 
@@ -1127,7 +1205,7 @@ def send_to_edius(prefer_edl: bool = False) -> Dict[str, Any]:
         import glob
         plans_found = glob.glob(os.path.join(OUTPUT_DIR, "*_plan_*.json"))
         if not plans_found:
-            return {"success": False, "error": "Koi EDIUS timeline nahi mili. Pehle EDIUS select karke 'Build timelines' chalayein."}
+            return {"success": False, "error": "Koi EDIUS timeline nahi mili. Pehle EDIUS select karke 'Make my edit' dabayein."}
         plans_found.sort(key=os.path.getmtime, reverse=True)
         with open(plans_found[0], "r", encoding="utf-8") as f:
             pdata = json.load(f)
@@ -1638,6 +1716,63 @@ def plan_with_song(fmt: str, analyzed: List[Dict[str, Any]], audio_path: str, mu
     return plan
 
 
+def song_key(mode: str, fmt: str) -> str:
+    """The plan a ticked film becomes: the second film of YouTube and music video is planned as a teaser."""
+    return "teaser" if fmt == "full_film" and mode in ("youtube", "music_video") else fmt
+
+
+def songs_for_films(job_id: str, source: str, only_for: str, mode: str, formats: List[str]) -> Dict[str, Tuple[str, Dict[str, Any]]]:
+    """{film: (song, its beats)} for a folder of songs, or for one song that is meant for one film only."""
+    from packages.ai_engine import song_picker
+    from packages.ai_engine.beat_analyzer import beat_analyzer
+    cache = os.path.join(OUTPUT_DIR, "songs")
+    films = [k for k in dict.fromkeys(song_key(mode, f) for f in formats) if k != "full_film"]   # the full film keeps its own sound
+    if os.path.isfile(source):
+        key = song_key(mode, only_for)
+        _log(job_id, f"Analysing music beats: {os.path.basename(source)} (only for the {key.replace('_', ' ')})", "info")
+        return {key: (source, _stoppable(job_id, song_picker.listen, source, beat_analyzer.analyze_audio, cache))}
+    films = films or ["teaser", "highlight", "reel"]
+    found = song_picker.list_songs(source)
+    if not found:
+        _log(job_id, "There is no song in the chosen song folder; the edit is made without one.", "warning")
+        return {}
+    if len(found) > song_picker.MAX_SONGS:
+        _log(job_id, f"The song folder has {len(found)} songs; the first {song_picker.MAX_SONGS} are used.", "warning")
+        found = found[:song_picker.MAX_SONGS]
+    _log(job_id, f"🎼 Listening to {len(found)} song{'s' if len(found) != 1 else ''} to find the right one for each film…", "info")
+    heard = []
+    for path in found:
+        try:
+            heard.append((path, _stoppable(job_id, song_picker.listen, path, beat_analyzer.analyze_audio, cache)))
+        except JobStopped:
+            raise
+        except Exception as e:
+            _log(job_id, f"{os.path.basename(path)} cannot be played and is left out.", "warning")
+    if not heard:
+        return {}
+    info = dict(heard)
+    kinds = {"teaser": "reel", "highlight": "reel"} if mode == "reels" else {"teaser": "reel"} if mode == "youtube" else {}
+    picked = song_picker.choose(heard, films, source, kinds)
+    for film, path in picked.items():
+        _log(job_id, f"  🎵 {film.replace('_', ' ').title()}: {os.path.basename(path)} ({info[path].get('bpm', '?')} BPM)", "info")
+    return {film: (path, info[path]) for film, path in picked.items()}
+
+
+# length of the films outside the wedding, to find the part of the song for them
+SONG_PART = {"event": {"highlight": 180.0, "reel": 30.0}, "reels": {"teaser": 45.0, "highlight": 30.0},
+             "youtube": {"highlight": 360.0, "teaser": 60.0}, "music_video": {"teaser": 60.0}}
+
+
+def song_part(mode: str, key: str, song: str, info: Optional[Dict[str, Any]], seconds: float = 0.0) -> Tuple[str, Dict[str, Any]]:
+    """The strongest part of the song at the length of this film, so a reel does not play only the quiet intro.
+    The wedding films do this themselves (plan_with_song); a music video keeps the whole song its takes were shot to."""
+    seconds = seconds or SONG_PART.get(mode, {}).get(key, 0.0)
+    if not (seconds and song and info and os.path.isfile(song)):
+        return song, info or {}
+    from packages.ai_engine.song_fit import fit_song
+    return fit_song(song, info, seconds, os.path.join(OUTPUT_DIR, "songs"))
+
+
 def _edit_report(plan: Dict[str, Any], analyzed: List[Dict[str, Any]]) -> str:
     c = plan.get("edit_check") or {}
     text = f"✅ {plan.get('sequence_name')}: {c.get('seconds')}s · {c.get('shots')} shots from {c.get('angles')} different angles"
@@ -1650,11 +1785,13 @@ def _edit_report(plan: Dict[str, Any], analyzed: List[Dict[str, Any]]) -> str:
 
 def wedding_job(job_id: str, folder: str, audio_path: str, formats: List[str], target_nle: str = "resolve", mode: str = "wedding",
                 ref_video: str = "", instructions: str = "", tier: str = "free", ai_music: bool = False, voiceover: str = "",
-                same_day: bool = False, deliver: str = "editor") -> None:
+                same_day: bool = False, deliver: str = "editor", audio_for: str = "") -> None:
     """`voiceover`: "" = none, "auto" = Smart AI writes the script, anything else = the script to speak.
     `same_day` (wedding): Same-Day mode — quick analysis, no Smart AI shot review, plus the 05 Same-Day Edit.
     `deliver`: "editor" = timelines in the editing program (as before), "video" = finished MP4s in the output
-    folder only, "both"."""
+    folder only, "both".
+    `audio_path`: one song, or a folder of songs (every film gets the one that suits it).
+    `audio_for`: "" = the song is for every film, else the one film it is for ("highlight")."""
     deliver = deliver if deliver in ("editor", "video", "both") else "editor"
     if deliver == "video":
         target_nle = "none"
@@ -1696,6 +1833,31 @@ def wedding_job(job_id: str, folder: str, audio_path: str, formats: List[str], t
         else:
             _log(job_id, f"Found {len(videos)} video clip(s) and {len(images)} graphic/PSD asset(s) ({scan['total_gb']} GB).")
 
+        # A folder of songs, or one song for one film only: then every film has its own song (or none)
+        songs: Dict[str, Tuple[str, Dict[str, Any]]] = {}
+        parts: Dict[str, Tuple[str, Any, Any]] = {}
+        music_info: Optional[Dict[str, Any]] = None
+        beat_times: Optional[List[float]] = None
+        audio_path = os.path.expanduser((audio_path or "").strip().strip('"'))
+        if os.path.isdir(audio_path) and (mode == "custom" or is_motion_graphics):
+            from packages.ai_engine.song_picker import list_songs
+            audio_path = next(iter(list_songs(audio_path)), "")          # a photo ad has one voice
+        elif os.path.isdir(audio_path) or (audio_for and os.path.isfile(audio_path) and mode != "custom"):
+            songs = songs_for_films(job_id, audio_path, audio_for, mode, formats)
+            audio_path = ""
+
+        def tune(key: str) -> Tuple[str, Optional[Dict[str, Any]], Optional[List[float]]]:
+            """(song, its structure, its beats) of one film"""
+            if key in parts:
+                return parts[key]
+            path, heard = songs.get(key) or (audio_path, music_info)
+            beats = heard.get("beat_times") if key in songs else beat_times
+            if path and heard and (mode == "event" or (key in songs and not audio_for)):
+                path, heard = song_part(mode, key, path, heard)
+                beats = heard.get("beat_times") or beats
+                parts[key] = (path, heard, beats)
+            return path, heard, beats
+
         # 1. Analyse every clip (Same-Day mode: quick analysis, fewer frames sampled)
         quick = mode == "wedding" and (same_day or "same_day" in formats)
         if quick and "same_day" not in formats:
@@ -1718,7 +1880,7 @@ def wedding_job(job_id: str, folder: str, audio_path: str, formats: List[str], t
                     total_dur = res.get('duration', 0)
                     faces = (res.get("faces") or {}).get("count", 0)
                     seen = " · ".join(x for x in [
-                        (res.get("moment") or "").replace("_", " ").title(), res.get("shot_type", "").replace("_", " "),
+                        (res.get("moment") or "").replace("_", " ").title() if mode == "wedding" else "", res.get("shot_type", "").replace("_", " "),
                         res.get("camera_move", "").replace("_", " "), f"{faces} face{'s' if faces != 1 else ''}" if "faces" in res else "",
                         res.get("audio_type", ""), f"wedding score {res['wedding_score']:.0f}" if "wedding_score" in res else ""] if x)
                     _log(job_id, f"[{i}/{len(raw_clips)}] {os.path.basename(vp)} ({total_dur:.1f}s){' ⚡cached' if res.get('from_cache') else ''} → "
@@ -1732,10 +1894,10 @@ def wedding_job(job_id: str, folder: str, audio_path: str, formats: List[str], t
         if not analyzed:
             raise RuntimeError("None of the clips could be analysed.")
 
-        # Wedding only: put every camera's footage in real shoot-time order (other modes follow the music)
+        # Wedding and event: put every camera's footage in real shoot-time order (other modes follow the music)
         from packages.ai_engine import multicam_sync
         multicam = False
-        if mode == "wedding" and videos:
+        if mode in ("wedding", "event") and videos:
             from packages.ai_engine import shot_prep
             try:
                 analyzed, old_edits = shot_prep.prepare(analyzed, os.path.join(in_clip_trimmer.cache_dir, "looks"))
@@ -1752,30 +1914,32 @@ def wedding_job(job_id: str, folder: str, audio_path: str, formats: List[str], t
             if reordered:
                 _log(job_id, f"🔢 {reordered} clips carry the date of the copy, not of the shoot - their file numbers give the order.", "info")
             analyzed.sort(key=lambda c: c.get("abs_start", 0))
-            from packages.ai_engine.in_clip_trimmer import label_moments
-            relabelled = label_moments(analyzed)
-            counts: Dict[str, int] = {}
-            for c in analyzed:
-                if c.get("moment"):
-                    counts[c["moment"]] = counts.get(c["moment"], 0) + 1
-            if counts:
-                _log(job_id, "🎬 Moments found: " + ", ".join(f"{k.replace('_', ' ').title()} {v}" for k, v in
-                                                           sorted(counts.items(), key=lambda kv: -kv[1]))
-                     + (f" ({relabelled} clips placed by shoot time)" if relabelled else ""), "info")
-            # People: only when the editor turned recognition on for this project (stays on this computer)
-            try:
-                from packages.ai_engine import people
-                prev = people.load_store(folder)
-                if prev and prev.get("consent"):
-                    _log(job_id, "👥 Recognising the bride, groom and family (on this computer)…", "info")
-                    store = people.scan_project(analyzed, folder, people.ensure_model())
-                    roles = sorted({p["role"] for p in store["persons"] if p.get("role")})
-                    _log(job_id, f"   {len(store['persons'])} people" + (f" · {', '.join(roles)}" if roles else ""), "info")
-            except Exception as e:
-                _log(job_id, f"People recognition skipped: {e}", "warning")
+            if mode == "wedding":
+                from packages.ai_engine.in_clip_trimmer import label_moments
+                relabelled = label_moments(analyzed)
+                counts: Dict[str, int] = {}
+                for c in analyzed:
+                    if c.get("moment"):
+                        counts[c["moment"]] = counts.get(c["moment"], 0) + 1
+                if counts:
+                    _log(job_id, "🎬 Moments found: " + ", ".join(f"{k.replace('_', ' ').title()} {v}" for k, v in
+                                                               sorted(counts.items(), key=lambda kv: -kv[1]))
+                         + (f" ({relabelled} clips placed by shoot time)" if relabelled else ""), "info")
+                # People: only when the editor turned recognition on for this project (stays on this computer)
+                try:
+                    from packages.ai_engine import people
+                    prev = people.load_store(folder)
+                    if prev and prev.get("consent"):
+                        _log(job_id, "👥 Recognising the bride, groom and family (on this computer)…", "info")
+                        store = people.scan_project(analyzed, folder, people.ensure_model())
+                        roles = sorted({p["role"] for p in store["persons"] if p.get("role")})
+                        _log(job_id, f"   {len(store['persons'])} people" + (f" · {', '.join(roles)}" if roles else ""), "info")
+                except Exception as e:
+                    _log(job_id, f"People recognition skipped: {e}", "warning")
         audio_synced_plan = None
         if (mode in ("youtube", "music_video") or is_motion_graphics) and videos:
-            song = audio_path if (mode == "music_video" and audio_path and os.path.isfile(audio_path)) else None
+            playback = tune("highlight")[0] if mode == "music_video" else ""
+            song = playback if playback and os.path.isfile(playback) else None
             _log(job_id, "Syncing clips by their sound" + (" to the song…" if song else "…"), "info")
             arep = _stoppable(job_id, multicam_sync.audio_sync_clips, analyzed, folder, song)
             if arep["mode"] == "song" and arep["synced"]:
@@ -1852,7 +2016,7 @@ def wedding_job(job_id: str, folder: str, audio_path: str, formats: List[str], t
             elif ai_music or voiceover:
                 music_file, voice_path, voice_seconds = smart_audio(
                     job_id, mode, formats, analyzed, instructions, story_note,
-                    ai_music and not (audio_path and os.path.isfile(audio_path)), voiceover)
+                    ai_music and not songs and not (audio_path and os.path.isfile(audio_path)), voiceover)
                 if music_file:
                     audio_path = music_file
                 if (music_file or voice_path) and not credit_used:
@@ -1870,8 +2034,6 @@ def wedding_job(job_id: str, folder: str, audio_path: str, formats: List[str], t
                 _log(job_id, f"Vows skipped: {e}", "warning")
 
         # 2.5. Music beats (from song or reference reel)
-        beat_times = None
-        music_info: Optional[Dict[str, Any]] = None
         if audio_path and os.path.isfile(audio_path):
             _log(job_id, f"Analysing music beats: {os.path.basename(audio_path)}", "info")
             beats = _stoppable(job_id, beat_analyzer.analyze_audio, audio_path, 25.0)
@@ -1911,7 +2073,7 @@ def wedding_job(job_id: str, folder: str, audio_path: str, formats: List[str], t
         director_reply = ""
 
         # Prepare archival multi-cam / full-film / synced-takes tracks upfront (no need for Claude to cut 2-hour raw footage by hand)
-        if mode == "wedding" and "full_film" in formats:
+        if mode in ("wedding", "event") and "full_film" in formats:
             if multicam:
                 plans["full_film"] = multicam_sync.plan_multicam_tracks(analyzed)
                 plans["multicam_edit"] = multicam_sync.plan_multicam_film(analyzed)
@@ -1920,6 +2082,8 @@ def wedding_job(job_id: str, folder: str, audio_path: str, formats: List[str], t
                              "all footage kept and lined up in time. 04_Multicam_Auto_Edit switches between them.", "info")
             else:
                 plans["full_film"] = story_planner.plan_full_film(analyzed, instructions=instructions)
+                if mode == "event":
+                    plans["full_film"]["sequence_name"] = "03_Full_Event_Film"
         if audio_synced_plan:
             plans["audio_synced"] = audio_synced_plan
 
@@ -1929,6 +2093,7 @@ def wedding_job(job_id: str, folder: str, audio_path: str, formats: List[str], t
             "folder": folder,
             "project_name": os.path.basename(folder.rstrip("/\\")),
             "audio": audio_path,
+            "songs": {k: v[0] for k, v in songs.items()},
             "voiceover": voice_path,
             "voiceover_duration": voice_seconds,
             "mode": mode,
@@ -1960,6 +2125,7 @@ def wedding_job(job_id: str, folder: str, audio_path: str, formats: List[str], t
                     target_nle=target_nle,
                     audio_path=audio_path,
                     music_info=music_info,
+                    songs=songs,
                     ref_video=ref_video,
                     ref_lut_path=ref_lut_path,
                     voice_path=voice_path,
@@ -1979,34 +2145,39 @@ def wedding_job(job_id: str, folder: str, audio_path: str, formats: List[str], t
         # Fill in any formats not built by Claude-Code Director (also the standard path for Local/Free/Same-Day)
         if mode == "reels":
             if "teaser" in formats and "teaser" not in plans:
-                p = story_planner.plan_teaser(analyzed, target_duration=45.0, is_vertical=(not is_square), instructions=instructions, ref_video_path=ref_video, beat_times=beat_times)
+                p = story_planner.plan_teaser(analyzed, target_duration=45.0, is_vertical=(not is_square), instructions=instructions, ref_video_path=ref_video, beat_times=tune("teaser")[2])
                 p["sequence_name"] = f"01_Ad_{'Square_1x1' if is_square else 'Reel_9x16'}"
                 p["aspect_ratio"] = target_aspect
                 plans["teaser"] = p
             if "highlight" in formats and "highlight" not in plans:
-                p = story_planner.plan_teaser(analyzed, target_duration=30.0, is_vertical=(not is_square), instructions=instructions, ref_video_path=ref_video, beat_times=beat_times)
+                p = story_planner.plan_teaser(analyzed, target_duration=30.0, is_vertical=(not is_square), instructions=instructions, ref_video_path=ref_video, beat_times=tune("highlight")[2])
                 p["sequence_name"] = f"02_Ad_{'Square_30s_1x1' if is_square else 'Shorts_30s'}"
                 p["aspect_ratio"] = target_aspect
                 plans["highlight"] = p
         elif mode == "youtube":
             if ("teaser" in formats or "highlight" in formats) and "highlight" not in plans:
-                p = story_planner.plan_highlight(analyzed, beat_times=beat_times, target_duration=360.0, instructions=instructions, ref_video_path=ref_video)
+                p = story_planner.plan_highlight(analyzed, beat_times=tune("highlight")[2], target_duration=360.0, instructions=instructions, ref_video_path=ref_video)
                 p["sequence_name"] = "01_YouTube_Main_Edit"
                 plans["highlight"] = p
             if "full_film" in formats and "teaser" not in plans:
-                p = story_planner.plan_teaser(analyzed, target_duration=60.0, is_vertical=True, instructions=instructions, ref_video_path=ref_video, beat_times=beat_times)
+                p = story_planner.plan_teaser(analyzed, target_duration=60.0, is_vertical=True, instructions=instructions, ref_video_path=ref_video, beat_times=tune("teaser")[2])
                 p["sequence_name"] = "02_YouTube_Shorts_Highlights"
                 p["aspect_ratio"] = "9:16 (1080x1920)"
                 plans["teaser"] = p
         elif mode == "music_video":
             if ("teaser" in formats or "highlight" in formats) and "highlight" not in plans:
-                p = story_planner.plan_highlight(analyzed, beat_times=beat_times, target_duration=180.0, instructions=instructions, ref_video_path=ref_video)
+                p = story_planner.plan_highlight(analyzed, beat_times=tune("highlight")[2], target_duration=180.0, instructions=instructions, ref_video_path=ref_video)
                 p["sequence_name"] = "01_Music_Video_Cut"
                 plans["highlight"] = p
             if "full_film" in formats and "teaser" not in plans:
-                p = story_planner.plan_teaser(analyzed, target_duration=60.0, is_vertical=False, instructions=instructions, ref_video_path=ref_video, beat_times=beat_times)
+                p = story_planner.plan_teaser(analyzed, target_duration=60.0, is_vertical=False, instructions=instructions, ref_video_path=ref_video, beat_times=tune("teaser")[2])
                 p["sequence_name"] = "02_Cinematic_Mood_Montage"
                 plans["teaser"] = p
+        elif mode == "event":
+            # birthday, engagement, company or school event: a strong opening, then the day in order
+            for key, seconds, upright, name in EVENT_FILMS:
+                if key in formats and key not in plans:
+                    plans[key] = _event_film(analyzed, key, seconds, instructions, ref_video, tune(key)[2])
         elif mode == "custom" or is_motion_graphics:
             shape = _ad_shape(is_square, instructions)
             if ("highlight" in formats or "teaser" in formats) and "highlight" not in plans:
@@ -2042,26 +2213,28 @@ def wedding_job(job_id: str, folder: str, audio_path: str, formats: List[str], t
             for fmt in ("teaser", "highlight", "reel", "same_day"):
                 if fmt not in missing_wedding:
                     continue
-                plans[fmt] = plan_with_song(fmt, analyzed, audio_path, music_info, FILM_SECONDS[fmt],
-                                            beat_times=beat_times, instructions=instructions, ref_video_path=ref_video,
+                song, song_info, song_beats = tune(fmt)
+                plans[fmt] = plan_with_song(fmt, analyzed, song, song_info, FILM_SECONDS[fmt],
+                                            beat_times=song_beats, instructions=instructions, ref_video_path=ref_video,
                                             edit_plan=edit_plans.get(fmt))
                 _log(job_id, "  " + _edit_report(plans[fmt], analyzed), "info")
 
         for key, p in plans.items():
             if p.get("tracks"):
                 continue
-            if audio_path and os.path.isfile(audio_path) and key in ("teaser", "highlight", "reel", "same_day") and not p.get("audio"):
-                p["audio"] = audio_path  # music bed under the edit
+            song = tune(key)[0]
+            if song and os.path.isfile(song) and key in ("teaser", "highlight", "reel", "same_day") and not p.get("audio"):
+                p["audio"] = song  # music bed under the edit
             if voice_path and key in ("teaser", "highlight") and not p.get("voiceover"):
                 p["voiceover"], p["voiceover_duration"] = voice_path, voice_seconds
 
         # YouTube, Music Video and Reels: snap non-Claude rule-based cuts to beats
-        if mode in ("youtube", "music_video", "reels"):
-            if beat_times:
+        if mode in ("youtube", "music_video", "reels", "event"):
+            if beat_times or songs:
                 for k, p in plans.items():
-                    if p.get("tracks") or k in director_built_keys:
+                    if p.get("tracks") or k in director_built_keys or not tune(k)[2]:
                         continue  # synced takes & Claude-crafted cuts keep their exact timing
-                    n = _snap_to_beats(p, beat_times)
+                    n = _snap_to_beats(p, tune(k)[2])
                     _log(job_id, f"  🎵 {p.get('sequence_name')}: {n} cuts placed on the beat", "info")
             elif not director_built_keys:
                 _log(job_id, "Add a song in AI Studio to cut this edit on the beat.", "warning")
@@ -2282,6 +2455,23 @@ def _ad_shape(is_square: bool, instructions: str, short: bool = False) -> str:
     return "9:16" if short or re.search(r"reel|short|vertical|upright|9\s*[:x]\s*16", instructions or "", re.I) else "16:9"
 
 
+# key, seconds, upright, timeline name
+EVENT_FILMS = (("highlight", 180.0, False, "01_Event_Highlight"), ("reel", 30.0, True, "02_Event_Reel_9x16"))
+
+
+def _event_film(analyzed: List[Dict[str, Any]], key: str, seconds: float, instructions: str, ref_video: str,
+                beat_times: Optional[List[float]]) -> Dict[str, Any]:
+    """An event has no rituals, so the wedding story is not used: hook first, then the best shots in shoot order."""
+    from packages.ai_engine.story_planner import story_planner
+    upright, name = next((u, n) for k, _, u, n in EVENT_FILMS if k == key)
+    p = story_planner.plan_teaser(analyzed, target_duration=seconds, is_vertical=upright, instructions=instructions,
+                                  ref_video_path=ref_video, beat_times=beat_times)
+    p["sequence_name"] = name
+    if upright:
+        p["aspect_ratio"] = "9:16 (1080x1920)"
+    return p
+
+
 def _desired_director_formats(
     mode: str,
     formats: List[str],
@@ -2307,6 +2497,11 @@ def _desired_director_formats(
             specs.append({"key": "highlight", "name": "01_Music_Video_Cut", "seconds": 180, "aspect": "16:9", "style": "music_video"})
         if "full_film" in formats:
             specs.append({"key": "teaser", "name": "02_Cinematic_Mood_Montage", "seconds": 60, "aspect": "16:9", "style": "music_montage"})
+    elif mode == "event":
+        for key, seconds, upright, name in EVENT_FILMS:
+            if key in formats:
+                specs.append({"key": key, "name": name, "seconds": int(seconds), "aspect": "9:16" if upright else "16:9",
+                              "style": "event reel, not a wedding" if upright else "event film (birthday, company or party), not a wedding"})
     elif mode == "custom" or is_motion_graphics:
         asp, short_asp = _ad_shape(is_square, instructions), _ad_shape(is_square, instructions, short=True)
         if "highlight" in formats or "teaser" in formats:
@@ -2337,6 +2532,7 @@ def _run_claude_code_director_build(
     voice_path: str,
     instructions: str,
     is_motion_graphics: bool,
+    songs: Optional[Dict[str, Tuple[str, Dict[str, Any]]]] = None,
 ) -> Tuple[set, set, str]:
     """Runs the FULL Claude-Code Autonomous Film Director Agent inside wedding_job() whenever Smart AI is ON.
     Bypasses rigid template rules so Claude watches real frames, studies the reference & song,
@@ -2376,6 +2572,12 @@ def _run_claude_code_director_build(
             f"Song / Audio track: {audio_path} (BPM ~{bpm}, drops at {[round(float(d), 1) for d in drops[:8]]}). "
             "Call director_analyze_audio on it to align major cuts to bars/beats/drops and end cleanly at audible_end.\n"
         )
+    if songs:
+        music_note = ("Every timeline has its OWN song (already chosen; it is attached by itself when you leave `music` out):\n"
+                      + "".join(f"  - key='{k}': {path} (BPM ~{info.get('bpm') or '?'}, drops at {[round(float(d), 1) for d in (info.get('drop_times') or [])[:8]]})\n"
+                                for k, (path, info) in songs.items())
+                      + "A timeline that is not in this list has no song: pass music='' and let the real sound carry it.\n"
+                        "Call director_analyze_audio on each song before cutting its timeline.\n")
     ref_note = (
         f"Reference Video / Style to match: {ref_video}\n"
         "  -> MUST inspect it visually with director_view_media so your hook, framing, shot rhythm, and energy match the reference!\n"
@@ -2551,6 +2753,7 @@ def _reedit_rules_job(job_id: str, prompt: str, target_timeline: str = "all", ta
 
         folder = data.get("folder", "")
         audio_path = data.get("audio", "")
+        songs = {k: v for k, v in (data.get("songs") or {}).items() if os.path.isfile(str(v))}
         mode = data.get("mode", "wedding")
         analyzed = data.get("analyzed", [])
         plans = data.get("plans", {})
@@ -2638,6 +2841,13 @@ def _reedit_rules_job(job_id: str, prompt: str, target_timeline: str = "all", ta
             except Exception:
                 pass
 
+        def tune(key: str) -> Tuple[str, Optional[Dict[str, Any]], Optional[List[float]]]:
+            if key not in songs:
+                return audio_path, music_info, beat_times
+            from packages.ai_engine.song_picker import listen
+            heard = _stoppable(job_id, listen, songs[key], beat_analyzer.analyze_audio, os.path.join(OUTPUT_DIR, "songs"))
+            return songs[key], heard, heard.get("beat_times")
+
         # 5. Re-plan the targeted sequence(s)
         if not analyzed:
             raise RuntimeError("A podcast or class is re-edited by your own AI: connect Claude or another AI in Settings, "
@@ -2655,38 +2865,44 @@ def _reedit_rules_job(job_id: str, prompt: str, target_timeline: str = "all", ta
         if target_key in ("all", "teaser") and ("teaser" in plans or mode in ("wedding", "reels")):
             t_dur = asked_seconds(prompt, "teaser") or (30.0 if "30s" in prompt.lower() else 45.0 if "45s" in prompt.lower() else 60.0)
             is_vert = directives.get("is_vertical", mode == "reels")
+            song, song_info, song_beats = tune("teaser")
             _log(job_id, f"Re-cutting Teaser ({int(t_dur)}s, Pacing: {pacing})…", "info")
             if mode == "wedding":
-                new_teaser = plan_with_song("teaser", analyzed, audio_path, music_info, t_dur, beat_times=beat_times, instructions=prompt,
+                new_teaser = plan_with_song("teaser", analyzed, song, song_info, t_dur, beat_times=song_beats, instructions=prompt,
                                             ref_video_path=ref_video, is_vertical=is_vert)
             else:
                 new_teaser = story_planner.plan_teaser(analyzed, target_duration=t_dur, is_vertical=is_vert, instructions=prompt,
-                                                       ref_video_path=ref_video, beat_times=beat_times, story_mode=None, music_info=music_info)
+                                                       ref_video_path=ref_video, beat_times=song_beats, story_mode=None, music_info=song_info)
             new_teaser["sequence_name"] = new_name("teaser", f"01_Wedding_Teaser_v2_{int(t_dur)}s")
-            if audio_path and os.path.isfile(audio_path) and not new_teaser.get("audio"):
-                new_teaser["audio"] = audio_path
-                if beat_times:
-                    moved = _snap_to_beats(new_teaser, beat_times)
+            if song and os.path.isfile(song) and not new_teaser.get("audio"):
+                new_teaser["audio"] = song
+                if song_beats:
+                    moved = _snap_to_beats(new_teaser, song_beats)
                     _log(job_id, f"  🎵 {new_teaser['sequence_name']}: {moved} cuts locked to song beats", "info")
             plans["teaser"] = new_teaser
             updated_plans["teaser"] = new_teaser
             _log(job_id, f"  ✨ Teaser re-cut: {new_teaser.get('clip_count')} clips, {new_teaser.get('total_duration')}s", "info")
 
         # Re-cut Highlight
-        if target_key in ("all", "highlight") and ("highlight" in plans or mode in ("wedding", "youtube", "music_video")):
+        if target_key in ("all", "highlight") and ("highlight" in plans or mode in ("wedding", "youtube", "music_video", "event")):
             h_dur = asked_seconds(prompt, "highlight") or (180.0 if "3 min" in prompt.lower() else 120.0 if "2 min" in prompt.lower() else 240.0)
+            song, song_info, song_beats = tune("highlight")
             _log(job_id, f"Re-cutting Highlight ({round(h_dur/60, 1)}min, Pacing: {pacing})…", "info")
             if mode == "wedding":
-                new_hl = plan_with_song("highlight", analyzed, audio_path, music_info, h_dur, beat_times=beat_times, instructions=prompt,
+                new_hl = plan_with_song("highlight", analyzed, song, song_info, h_dur, beat_times=song_beats, instructions=prompt,
                                         ref_video_path=ref_video)
+            elif mode == "event":
+                song, song_info = song_part(mode, "highlight", song, song_info, asked_seconds(prompt, "highlight") or 180.0)
+                song_beats = song_info.get("beat_times") or song_beats
+                new_hl = _event_film(analyzed, "highlight", asked_seconds(prompt, "highlight") or 180.0, prompt, ref_video, song_beats)
             else:
-                new_hl = story_planner.plan_highlight(analyzed, beat_times=beat_times, target_duration=h_dur, ref_video_path=ref_video,
-                                                      instructions=prompt, story_mode=None, music_info=music_info)
+                new_hl = story_planner.plan_highlight(analyzed, beat_times=song_beats, target_duration=h_dur, ref_video_path=ref_video,
+                                                      instructions=prompt, story_mode=None, music_info=song_info)
             new_hl["sequence_name"] = new_name("highlight", "02_Cinematic_Highlight_v2")
-            if audio_path and os.path.isfile(audio_path) and not new_hl.get("audio"):
-                new_hl["audio"] = audio_path
-                if beat_times:
-                    moved = _snap_to_beats(new_hl, beat_times)
+            if song and os.path.isfile(song) and not new_hl.get("audio"):
+                new_hl["audio"] = song
+                if song_beats:
+                    moved = _snap_to_beats(new_hl, song_beats)
                     _log(job_id, f"  🎵 {new_hl['sequence_name']}: {moved} cuts locked to song beats", "info")
             plans["highlight"] = new_hl
             updated_plans["highlight"] = new_hl
@@ -2696,7 +2912,7 @@ def _reedit_rules_job(job_id: str, prompt: str, target_timeline: str = "all", ta
         if target_key in ("all", "full_film") and "full_film" in plans:
             _log(job_id, "Re-cutting Full Film with prompt directives…", "info")
             new_ff = story_planner.plan_full_film(analyzed, instructions=prompt)
-            new_ff["sequence_name"] = "03_Full_Wedding_Film_v2"
+            new_ff["sequence_name"] = new_name("full_film", "03_Full_Wedding_Film_v2")
             plans["full_film"] = new_ff
             updated_plans["full_film"] = new_ff
             _log(job_id, f"  ✨ Full Film re-cut: {new_ff.get('clip_count')} clips", "info")
@@ -3052,7 +3268,7 @@ def _use_credit(job_id: str, job_name: str) -> bool:
 
 
 # Length of the AI music per workflow (the edit is cut to the music's beats)
-MUSIC_SECONDS = {"reels": 50, "youtube": 300, "music_video": 180}
+MUSIC_SECONDS = {"reels": 50, "youtube": 300, "music_video": 180, "event": 190}
 
 
 def smart_audio(job_id: str, mode: str, formats: List[str], analyzed: List[Dict[str, Any]], instructions: str,
@@ -3356,7 +3572,7 @@ def director_call(name: str, args: Dict[str, Any], job_id: str = "") -> Any:
         path, data = _dir_project()
         info = get_last_plan()
         return {"project": info.get("project_name"), "plan_file": path, "folder": data.get("folder"),
-                "mode": data.get("mode"), "song": data.get("audio"), "reference_video": data.get("ref_video"),
+                "mode": data.get("mode"), "song": data.get("audio"), **({"songs": data["songs"]} if data.get("songs") else {}), "reference_video": data.get("ref_video"),
                 "editor": data.get("target_nle"), "deliver": data.get("deliver", "editor"), "instructions": data.get("instructions"),
                 "analysed_clips": len(data.get("analyzed", [])), "timelines": info.get("timelines", [])}
 
@@ -3604,7 +3820,7 @@ def director_call(name: str, args: Dict[str, Any], job_id: str = "") -> Any:
                 "color_balance": color_balance,
                 "duck_regions": [{"start": e["timeline_start"], "end": e["timeline_end"], "db": -18.0} for e in entries if e["duck_music"]]}
         music = args.get("music")
-        music = data.get("audio", "") if music is None else os.path.expanduser(str(music).strip().strip('"'))
+        music = ((data.get("songs") or {}).get(key) or data.get("audio", "")) if music is None else os.path.expanduser(str(music).strip().strip('"'))
         beat_times: List[float] = []
         drop_times: List[float] = []
         if music and os.path.isfile(music):
@@ -3682,7 +3898,10 @@ def director_call(name: str, args: Dict[str, Any], job_id: str = "") -> Any:
         plan["markers"] = markers[key]
         data.setdefault("plans", {})[key] = plan
         if music and os.path.isfile(music):
-            data["audio"] = music
+            if data.get("songs"):
+                data["songs"][key] = music
+            else:
+                data["audio"] = music
         saved = _dir_save_project(data)
         editor = args.get("editor") or "project"
         target = data.get("target_nle") or "resolve" if editor == "project" else editor
@@ -3707,7 +3926,7 @@ def director_call(name: str, args: Dict[str, Any], job_id: str = "") -> Any:
         fmt = str(args.get("format") or "teaser")
         seconds = float(args.get("seconds") or FILM_SECONDS.get(fmt, 60.0))
         instructions = str(args.get("instructions") or "")
-        music = _dir_music(data)
+        music = _dir_music(data, fmt)
         beat_times = (music or {}).get("beat_times")
         acts = None
         if args.get("acts"):
@@ -3715,7 +3934,7 @@ def director_call(name: str, args: Dict[str, Any], job_id: str = "") -> Any:
                                                      "mood": a.get("mood"), "cut": [a.get("cut_min", 1.2), a.get("cut_max", 2.4)]}
                                                     for a in args["acts"]]}
         analyzed = data.get("analyzed", [])
-        plan = plan_with_song(fmt if fmt in FILM_SECONDS else "teaser", analyzed, data.get("audio") or "", music, seconds,
+        plan = plan_with_song(fmt if fmt in FILM_SECONDS else "teaser", analyzed, (data.get("songs") or {}).get(fmt) or data.get("audio") or "", music, seconds,
                               beat_times=beat_times, instructions=instructions, edit_plan=acts)
         key = re.sub(r"[^A-Za-z0-9_\-]", "_", str(args.get("key") or fmt))[:40]
         plan["edited_by"] = "Smart AI Director (Story Director draft)"
@@ -3784,9 +4003,9 @@ def director_call(name: str, args: Dict[str, Any], job_id: str = "") -> Any:
 _MUSIC_CACHE: Dict[str, Dict[str, Any]] = {}
 
 
-def _dir_music(data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+def _dir_music(data: Dict[str, Any], film: str = "") -> Optional[Dict[str, Any]]:
     """The project song's beats, bars, sections and instrumental parts (analysed once per song)."""
-    song = data.get("audio") or ""
+    song = (data.get("songs") or {}).get(film) or data.get("audio") or ""
     if not song or not os.path.isfile(song):
         return None
     if song not in _MUSIC_CACHE:
@@ -4095,10 +4314,10 @@ OPEN_FOOTAGE_TOOL = {
                    "mode 'podcast' or 'tutorial' (class, lecture) also makes the clean edit without silences right away.",
     "input_schema": {"type": "object", "properties": {
         "folder": {"type": "string", "description": "full path of the footage folder"},
-        "song": {"type": "string", "description": "full path of the song (optional)"},
+        "song": {"type": "string", "description": "full path of the song, or of a folder of songs: then every film gets the one that suits it (optional)"},
         "reference_video": {"type": "string", "description": "path or link of a video whose style to match (optional)"},
-        "mode": {"type": "string", "enum": ["wedding", "reels", "youtube", "music_video", "custom", "podcast", "tutorial"],
-                 "default": "wedding", "description": "custom = photos / PSD layers with a voiceover"}},
+        "mode": {"type": "string", "enum": ["wedding", "event", "reels", "youtube", "music_video", "custom", "podcast", "tutorial"],
+                 "default": "wedding", "description": "event = birthday, engagement, company or school event, party; custom = photos / PSD layers with a voiceover"}},
         "required": ["folder"]},
 }
 
@@ -4125,7 +4344,7 @@ def _open_footage(args: Dict[str, Any], job_id: str, target_nle: str, deliver: s
     if not scan["success"]:
         raise RuntimeError(scan["error"])
     folder, song, ref = scan["folder"], clean(args.get("song")), str(args.get("reference_video") or "").strip().strip('"')
-    if song and not os.path.isfile(song):
+    if song and not os.path.exists(song):
         raise RuntimeError(f"Song not found: {song}")
     mode = str(args.get("mode") or "wedding")
     try:
@@ -4135,6 +4354,11 @@ def _open_footage(args: Dict[str, Any], job_id: str, target_nle: str, deliver: s
     known = {os.path.normpath(c.get("file_path") or "") for c in data.get("analyzed") or []}
     files = {os.path.normpath(f) for f in scan["videos"] + scan.get("images", [])}
     if known and os.path.normpath(data.get("folder") or "") == os.path.normpath(folder) and mode == data.get("mode") and not files - known:
+        if os.path.isdir(song):
+            data["songs"], song = {k: v[0] for k, v in songs_for_films(job_id, song, "", mode, []).items()}, ""
+            data["audio"] = ""
+        elif song:
+            data["songs"] = {}
         data.update(audio=song or data.get("audio"), ref_video=ref or data.get("ref_video"), target_nle=target_nle, deliver=deliver)
         _save_project_inplace(path, data)
         return {**director_call("director_project_overview", {}, job_id), "note": "This folder was already open; its timelines are kept."}
@@ -4444,6 +4668,10 @@ class AppRequestHandler(SimpleHTTPRequestHandler):
             self._json(license_status())
             return
 
+        if self.path == "/api/profile":
+            self._json({**my_work(), "me": load_profile()})
+            return
+
         if self.path == "/api/plans":
             self._json(fetch_plans())
             return
@@ -4533,7 +4761,7 @@ class AppRequestHandler(SimpleHTTPRequestHandler):
             import glob
             plans_found = glob.glob(os.path.join(OUTPUT_DIR, "*_plan_*.json"))
             if not plans_found:
-                self._json({"success": False, "error": "Koi edit plan nahi mila. Pehle 'Build timelines' run karein."})
+                self._json({"success": False, "error": "Koi edit plan nahi mila. Pehle 'Make my edit' dabayein."})
             else:
                 plans_found.sort(key=os.path.getmtime, reverse=True)
                 with open(plans_found[0], "r", encoding="utf-8") as f:
@@ -4573,6 +4801,13 @@ class AppRequestHandler(SimpleHTTPRequestHandler):
         elif self.path == "/api/browse":
             self._json(browse(data.get("kind", "folder"), data.get("prompt", "Select")))
 
+        elif self.path == "/api/songs":
+            from packages.ai_engine.song_picker import list_songs
+            path = os.path.expanduser(str(data.get("path") or "").strip().strip('"'))
+            folder = os.path.isdir(path)
+            self._json({"success": folder or os.path.isfile(path), "path": path, "folder": folder,
+                        "count": len(list_songs(path)) if folder else int(os.path.isfile(path))})
+
         elif self.path == "/api/scan-folder":
             res = scan_folder(data.get("path", ""))
             if res.get("success"):
@@ -4608,7 +4843,7 @@ class AppRequestHandler(SimpleHTTPRequestHandler):
                 return
             job_id = start_job(wedding_job, data.get("folder", ""), (data.get("audio") or "").strip(), formats, target_nle, mode, ref_video,
                                instructions, tier, bool(data.get("ai_music")), (data.get("voiceover") or "").strip()[:2500],
-                               bool(data.get("same_day")), str(data.get("deliver") or "editor"))
+                               bool(data.get("same_day")), str(data.get("deliver") or "editor"), str(data.get("audio_for") or ""))
             self._json({"success": True, "job_id": job_id})
 
         elif self.path == "/api/smart-ai/settings":
@@ -4650,6 +4885,9 @@ class AppRequestHandler(SimpleHTTPRequestHandler):
             key = (data.get("license_key") or "").strip()
             email = (data.get("email") or "").strip()
             self._json(license_manager.activate_license(key, email))
+
+        elif self.path == "/api/profile":
+            self._json(save_profile(data))
 
         elif self.path == "/api/license/deactivate":
             self._json(license_manager.deactivate_license())

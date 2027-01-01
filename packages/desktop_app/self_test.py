@@ -42,6 +42,10 @@ def _footage(root: str) -> dict:
                 os.path.join(paths["shaadi"], f"C{i + 1:04d}.mp4"))
     paths["song"] = os.path.join(root, "song.mp3")
     _ffmpeg("-f", "lavfi", "-i", "aevalsrc='0.7*sin(2*PI*60*t)*exp(-18*mod(t,0.5))+0.12*sin(2*PI*440*t)*gt(mod(t,8),4)':s=44100", "-t", "40", paths["song"])
+    paths["songs"] = os.path.join(root, "songs")
+    os.makedirs(paths["songs"])
+    for name in ("Reel dance.mp3", "Highlight.mp3"):
+        shutil.copy(paths["song"], os.path.join(paths["songs"], name))
     _ffmpeg("-f", "lavfi", "-i", "testsrc2=s=640x360:r=25", "-f", "lavfi", "-i", "aevalsrc='0.4*sin(2*PI*300*t)*lt(mod(t,5),3)':s=16000",
             "-t", "20", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", os.path.join(paths["talk"], "talk.mp4"))
     for i, colour in enumerate(("#7a1f2b", "#1f4d7a")):
@@ -113,6 +117,15 @@ def run() -> int:
             raise RuntimeError(json.dumps(out)[:500])
         return "own code runs"
 
+    def my_profile() -> str:
+        b._profile_file = lambda: os.path.join(root, "profile.json")
+        if not b.save_profile({"name": "Test Editor", "email": "test@example.com"}).get("success") or b.load_profile()["name"] != "Test Editor":
+            raise RuntimeError("the profile was not saved")
+        work = b.my_work()
+        if work["edits"] < 1 or work["videos"] < 2:
+            raise RuntimeError(f"work not counted: {work}")
+        return f"{work['edits']} edits, {work['videos']} videos"
+
     def exports() -> str:
         import packages.core_fcp.fcp_adapter  # noqa: F401
         from packages.core_edius.edius_adapter import EdiusAdapter
@@ -134,6 +147,9 @@ def run() -> int:
         check("wedding teaser and reel", lambda: films(b.wedding_job, paths["shaadi"], paths["song"], ["teaser", "reel"], "none", "wedding", "", "", "free",
                                                       deliver="video", count=2))
         check("the AI sees the footage", ai_sees)
+        check("event film with a folder of songs", lambda: films(b.wedding_job, paths["shaadi"], paths["songs"], ["highlight", "reel"], "none", "event", "", "",
+                                                                 "free", deliver="video", count=2))
+        check("my profile", my_profile)
         check("the AI runs its own code", ai_code)
         check("editing program files", exports)
         check("podcast", lambda: films(b.longform_job, paths["talk"], ["clean"], "none", "podcast", deliver="video"))

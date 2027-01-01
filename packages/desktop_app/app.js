@@ -35,13 +35,23 @@
     get(k) { try { return localStorage.getItem(k) || ""; } catch (e) { return ""; } },
     set(k, v) { try { localStorage.setItem(k, v); } catch (e) { /* ignore */ } },
   };
-  const fmtDate = (ts) => ts ? new Date(ts * 1000).toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" }) : "—";
+  const fmtDate = (ts) => ts ? new Date(ts * 1000).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" }) : "—";
+
+  // Hinglish hints in India, English everywhere else. Nothing to choose.
+  const INDIA = (() => {
+    try { if (/Kolkata|Calcutta/.test(Intl.DateTimeFormat().resolvedOptions().timeZone)) return true; } catch (e) { /* old webview */ }
+    return /^(hi|mr|gu|pa|bn|ta|te|kn|ml)\b|-IN$/i.test(navigator.language || "");
+  })();
+  const say = (hinglish, english) => (INDIA ? hinglish : english);
+  if (!INDIA) document.querySelectorAll("[data-en]").forEach((el) => {
+    if (el.matches("textarea, input")) el.placeholder = el.dataset.en; else el.textContent = el.dataset.en;
+  });
 
   // ------------------------------------------------------------------
   // Navigation
   // ------------------------------------------------------------------
-  const PAGES = { studio: "Edit", assistant: "AI Chat", plan: "Plan", settings: "Settings", tools: "All tools" };
-  const OLD_TABS = { home: "studio", profile: "plan", pricing: "plan" };
+  const PAGES = { studio: "Edit", assistant: "AI Chat", plan: "Plan", profile: "My Profile", settings: "Settings", tools: "All tools" };
+  const OLD_TABS = { home: "studio", pricing: "plan" };
 
   function go(tab) {
     tab = OLD_TABS[tab] || tab;
@@ -51,11 +61,15 @@
     if (tab === "settings") { loadDiagnostics(); loadAi(true); }
     if (tab === "tools") loadTools();
     if (tab === "plan") loadPlans();
+    if (tab === "profile") { fetchLicense(); loadWork(); }
+    document.querySelector(".content").scrollTop = 0;
   }
   document.querySelectorAll(".nav-item").forEach((b) => b.addEventListener("click", () => go(b.dataset.tab)));
   document.addEventListener("click", (e) => {
     const g = e.target.closest("[data-goto]");
     if (g) go(g.dataset.goto);
+    const u = e.target.closest("[data-url]");
+    if (u) openUrl(u.dataset.url);
   });
 
   async function openUrl(url) {
@@ -155,8 +169,11 @@
     if (window.avfAutoNle) window.avfAutoNle(data);
     if (data.resolve) {
       const r = data.resolve;
-      const text = r.resolve_running ? `Connected${r.version ? " · " + r.version : ""}` : r.app_running ? "Open" : r.installed ? "Installed" : "Not installed";
-      setStatus("st-resolve", r.resolve_running ? "ok" : r.installed || r.app_running ? "warn" : "", `DaVinci Resolve: ${text}`);
+      // needs_menu_click = the App Store version, which lets no other app in. The others take timelines while they are open.
+      const text = r.resolve_running ? `Connected${r.version ? " · " + r.version : ""}` : r.needs_menu_click ? "App Store version, cannot connect"
+        : r.app_running ? "Open, ready" : r.installed ? "Installed" : "Not installed";
+      setStatus("st-resolve", r.resolve_running || (r.app_running && !r.needs_menu_click) ? "ok" : r.installed || r.app_running ? "warn" : "", `DaVinci Resolve: ${text}`);
+      $("btn-get-resolve").hidden = !r.needs_menu_click;
       $("set-resolve").textContent = text;
       $("set-resolve-help").textContent = r.resolve_running || !(r.installed || r.app_running) ? "" : (r.help || "");
     }
@@ -172,7 +189,7 @@
       const project = ed.active_project_name || "";
       const text = (ed.running ? "Open" : ed.installed ? "Installed" : (ed.system_os && ed.system_os !== "Windows" ? "Files ready for a Windows PC" : "Not installed"))
         + (ed.installed || ed.running ? [ed.app_name || ed.version, dongle, project].filter(Boolean).map((x) => " · " + x).join("") : "");
-      const tip = ed.running && ed.uipi_blocked ? "EDIUS Admin mode me hai. Send karte waqt Windows ke popup par Yes dabayein." : `EDIUS: ${text}`;
+      const tip = ed.running && ed.uipi_blocked ? say("EDIUS Admin mode me hai. Send karte waqt Windows ke popup par Yes dabayein.", "EDIUS runs as administrator. Press Yes in the Windows window when sending.") : `EDIUS: ${text}`;
       setStatus("st-edius", ed.running ? "ok" : (ed.installed ? "warn" : ""), tip);
       $("set-edius").textContent = text;
     }
@@ -221,24 +238,93 @@
   // ------------------------------------------------------------------
   let license = { is_premium: false };
 
+  const plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
+  function flash(btn, text) {
+    const was = btn.dataset.was || (btn.dataset.was = btn.textContent);
+    btn.textContent = text;
+    setTimeout(() => { btn.textContent = was; }, 1600);
+  }
+  async function copyText(text, btn) {
+    let ok = false;
+    try { await navigator.clipboard.writeText(text); ok = true; } catch (e) {   // some windows refuse this; the older way still works there
+      const t = document.createElement("textarea");
+      t.value = text;
+      t.style.cssText = "position:fixed;opacity:0";
+      document.body.append(t);
+      t.select();
+      try { ok = document.execCommand("copy"); } catch (e2) { /* told on the button */ }
+      t.remove();
+    }
+    flash(btn, ok ? "Copied" : "Not copied");
+  }
+  const maskKey = (k) => k.split("-").map((x, i, a) => (i === 0 || i === a.length - 1 ? x : "•".repeat(x.length))).join("-");
+  let keyShown = false, keyEdit = false;
+  let me = { name: "", studio: "", email: "", phone: "", city: "", photo: "" };
+  const face = (el, photo, name) => {
+    el.textContent = photo ? "" : (name.trim()[0] || "A").toUpperCase();
+    el.style.backgroundImage = photo ? `url("${photo}")` : "";
+  };
+
   function renderLicense(l) {
     license = l;
     const inr = (n) => "₹" + Number(n).toLocaleString("en-IN");
     const limit = l.free_limit ?? 1;
-    const limitText = limit ? `${limit} project${limit === 1 ? "" : "s"} per day` : "paused";
-    const name = l.is_premium ? (l.client_name || l.plan_name) : "Free plan";
+    const limitText = limit ? `${plural(limit, "project")} per day` : "paused";
+    const days = l.expires_at ? Math.max(0, Math.ceil((l.expires_at * 1000 - Date.now()) / 86400000)) : null;
+    const ended = !l.is_premium && !!l.license_key;
+    const over = ended && (days === 0 || /expired/i.test(l.error || ""));
+    const name = me.name || me.studio ? me.name || me.studio : (l.is_premium || ended) && l.client_name ? l.client_name : l.is_premium ? l.plan_name : "Free plan";
+    const leftText = days === null ? "No end date" : days === 0 ? "Ends today" : `${plural(days, "day")} left`;
     $("chip-name").textContent = name;
-    $("chip-avatar").textContent = (name.trim()[0] || "A").toUpperCase();
-    $("chip-credits").textContent = l.is_premium ? `Until ${fmtDate(l.expires_at)}` : (l.free_left_today === 0 ? "Used for today" : limitText);
+    face($("chip-avatar"), me.photo, name);
+    face($("me-avatar"), me.photo, name);
+    $("chip-credits").textContent = l.is_premium ? leftText : over ? "Plan ended" : ended ? "Check your license" : (l.free_left_today === 0 ? "Used for today" : limitText);
     $("pf-plan").textContent = l.is_premium ? l.plan_name : "Free plan";
-    $("pf-line").textContent = l.is_premium ? [l.client_name, l.client_email, `valid until ${fmtDate(l.expires_at)}`].filter(Boolean).join(" · ")
+    $("pf-line").textContent = l.is_premium ? (days === null ? "Your plan is active." : `${leftText}, valid until ${fmtDate(l.expires_at)}.`)
       : `Every feature works, ${limitText}.`;
+
+    // My Profile
+    $("me-name").textContent = name;
+    $("me-mail").textContent = [me.name ? me.studio : "", me.city, me.email || l.client_email].filter(Boolean).join(" · ")
+      || (l.is_premium || ended ? "" : "Every feature is open to try.");
+    $("row-lic-mail").hidden = !l.client_email;
+    $("lic-mail").textContent = l.client_email || "";
+    const soon = l.is_premium && days !== null && days <= 7;
+    const tag = $("me-tag");
+    tag.textContent = l.is_premium ? (soon ? "Ending soon" : "Active") : over ? "Ended" : ended ? "Not confirmed" : "Free";
+    tag.className = `tag ${l.is_premium ? (soon ? "warn" : "ok") : ended ? "bad" : ""}`;
+    const today = l.free_left_today;
+    $("me-days").textContent = l.is_premium ? (days === null ? "∞" : String(days)) : ended && !over ? "—" : over ? "0" : today == null ? String(limit) : String(today);
+    $("me-days-label").textContent = l.is_premium ? (days === null ? "no end date" : `day${days === 1 ? "" : "s"} left`) : over ? "days left"
+      : ended ? "days not known" : today == null ? "free projects a day" : `of ${limit} free projects left today`;
+    const part = l.is_premium && days !== null && l.plan_days ? Math.min(1, days / l.plan_days) : 0;
+    $("me-track").hidden = !part;
+    $("me-bar").style.width = `${part * 100}%`;
+    $("me-bar").classList.toggle("warn", soon);
+    $("me-until").textContent = l.is_premium ? (days === null ? "Unlimited projects" : `Unlimited projects until ${fmtDate(l.expires_at)}`)
+      : over ? `${l.expires_at ? `Ended on ${fmtDate(l.expires_at)}. ` : ""}Renew to go on without a daily limit.` : ended ? l.error || "Press Check again when you are online." : "A plan removes the daily limit.";
+    $("btn-me-plan").hidden = l.is_premium && days === null;
+    $("btn-me-plan").textContent = l.is_premium || ended ? "Renew plan" : "Get a plan";
+    $("me-plan").textContent = l.is_premium ? l.plan_name : ended ? "Not active" : "Free plan";
+    $("me-version").textContent = $("app-version").textContent;
+    const has = !!l.license_key;
+    if (!has) keyEdit = false;
+    $("key-row").hidden = $("key-tools").hidden = !has;
+    $("key-form").hidden = has && !keyEdit;
+    $("row-phone").hidden = !l.is_premium;
+    $("btn-refresh-lic").hidden = !has;
+    if (has) $("key-text").textContent = keyShown ? l.license_key : maskKey(l.license_key);
+    $("btn-key-show").textContent = keyShown ? "Hide" : "Show";
+
+    // The last week, and once after the end
+    const bar = soon ? (days === 0 ? "Your plan ends today." : `Your plan ends in ${plural(days, "day")}.`) : over ? "Your plan has ended." : "";
+    $("plan-bar").hidden = !bar || store.get("avf.planBar") === `${l.expires_at}:${days}`;
+    $("plan-bar-text").textContent = bar;
     // Smart AI packs are no longer sold; customers who still have one see what is left and keep AI music and voiceover
     $("row-credits").hidden = !l.ai_enabled;
     $("lic-credits").textContent = l.unlimited ? "Unlimited" : String(l.credits_remaining);
-    $("lic-expiry").textContent = l.is_premium ? fmtDate(l.expires_at) : "—";
+    $("lic-expiry").textContent = l.is_premium || ended ? (l.expires_at ? fmtDate(l.expires_at) : l.is_premium ? "No end date" : "—") : "—";
     $("lic-machine").textContent = l.machine_id || "…";
-    if (l.license_key && !$("lic-key").value) $("lic-key").value = l.license_key;
     const err = $("lic-error");
     err.hidden = !l.error;
     err.textContent = l.error || "";
@@ -276,6 +362,8 @@
     try {
       const r = await api("/api/license/activate", { license_key: key });
       if (r.success) {
+        keyEdit = false;
+        $("lic-key").value = "";
         await fetchLicense();
         alert(`License activated on this computer: ${r.status.plan_name}.`);
       } else {
@@ -286,9 +374,13 @@
     }
   });
   $("btn-refresh-lic").addEventListener("click", async () => {
-    const r = await api("/api/license/refresh", {});
-    await fetchLicense();
-    if (!r.success && r.error) alert(r.error);
+    const btn = $("btn-refresh-lic");
+    btn.disabled = true;
+    try {
+      const r = await api("/api/license/refresh", {});
+      await fetchLicense();
+      if (r.success) flash(btn, "Up to date"); else if (r.error) alert(r.error);
+    } catch (e) { alert("The app did not answer. Please try again."); } finally { btn.disabled = false; }
   });
   $("btn-remove-lic").addEventListener("click", async () => {
     if (!confirm("Remove the license from this computer?")) return;
@@ -298,10 +390,111 @@
     alert(r.message);
   });
   $("btn-copy-machine").addEventListener("click", () => {
-    navigator.clipboard.writeText($("lic-machine").textContent);
-    $("btn-copy-machine").textContent = "Copied";
-    setTimeout(() => $("btn-copy-machine").textContent = "Copy", 1500);
+    copyText($("lic-machine").textContent, $("btn-copy-machine"));
   });
+  $("btn-key-show").addEventListener("click", () => { keyShown = !keyShown; renderLicense(license); });
+  $("btn-key-copy").addEventListener("click", () => {
+    copyText(license.license_key, $("btn-key-copy"));
+  });
+  $("btn-key-change").addEventListener("click", () => { keyEdit = !keyEdit; renderLicense(license); if (keyEdit) $("lic-key").focus(); });
+  $("lic-key").addEventListener("keydown", (e) => { if (e.key === "Enter") $("btn-activate").click(); });
+  $("plan-bar-close").addEventListener("click", () => {
+    const d = Math.max(0, Math.ceil((license.expires_at * 1000 - Date.now()) / 86400000));
+    store.set("avf.planBar", `${license.expires_at}:${d}`);
+    $("plan-bar").hidden = true;
+  });
+  $("btn-me-output").addEventListener("click", () => api("/api/open-folder", {}));
+
+  // Edit profile: name, studio, email, mobile, city, photo. Saved on this computer.
+  const meForm = $("me-form");
+  let mePhoto = "";
+  function editMe(open) {
+    meForm.hidden = !open;
+    $("btn-me-edit").setAttribute("aria-expanded", open);
+    $("me-form-error").hidden = true;
+    if (!open) { renderLicense(license); return; }
+    const l = license || {};
+    const first = { name: l.client_name, email: l.client_email };   // what the license knows is filled in already
+    meForm.querySelectorAll("input[name]").forEach((i) => { i.value = me[i.name] || first[i.name] || ""; i.removeAttribute("aria-invalid"); });
+    mePhoto = me.photo;
+    $("btn-me-photo-x").hidden = !mePhoto;
+    $("me-form-note").textContent = l.client_email ? "Kept on this computer only. The license and the phone app stay with the email it was bought with."
+      : "Kept on this computer only.";
+    meForm.elements.name.focus();
+  }
+  $("btn-me-edit").addEventListener("click", () => editMe(meForm.hidden));
+  $("btn-me-cancel").addEventListener("click", () => editMe(false));
+  const meError = (text, field) => {
+    $("me-form-error").textContent = text;
+    $("me-form-error").hidden = !text;
+    meForm.querySelectorAll("input[name]").forEach((i) => (i.name === field ? i.setAttribute("aria-invalid", "true") : i.removeAttribute("aria-invalid")));
+    if (field && meForm.elements[field]) meForm.elements[field].focus();
+  };
+  $("btn-me-photo").addEventListener("click", () => $("in-me-photo").click());
+  $("btn-me-photo-x").addEventListener("click", () => {
+    mePhoto = "";
+    $("btn-me-photo-x").hidden = true;
+    face($("me-avatar"), "", $("me-name").textContent);
+  });
+  $("in-me-photo").addEventListener("change", (e) => {
+    const file = e.target.files[0];
+    e.target.value = "";
+    if (!file) return;
+    const img = new Image(), url = URL.createObjectURL(file);
+    img.onload = () => {
+      const c = document.createElement("canvas"), side = Math.min(img.width, img.height);
+      c.width = c.height = 192;
+      c.getContext("2d").drawImage(img, (img.width - side) / 2, (img.height - side) / 2, side, side, 0, 0, 192, 192);
+      URL.revokeObjectURL(url);
+      mePhoto = c.toDataURL("image/png");
+      $("btn-me-photo-x").hidden = false;
+      meError("");
+      face($("me-avatar"), mePhoto, "");
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); meError("This picture cannot be opened. Please choose a JPG or PNG."); };
+    img.src = url;
+  });
+  meForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const body = { photo: mePhoto };
+    meForm.querySelectorAll("input[name]").forEach((i) => { body[i.name] = i.value; });
+    let r;
+    try { r = await api("/api/profile", body); } catch (err) { r = { error: err.message, ...(err.data || {}) }; }
+    if (!r.success) { meError(r.error || "Your profile could not be saved.", r.field); return; }
+    me = r.me;
+    editMe(false);
+  });
+
+  const MODE_NAMES = {};
+  document.querySelectorAll(".mode").forEach((b) => { MODE_NAMES[b.dataset.mode] = b.querySelector("b").textContent; });
+  async function loadWork() {
+    let w;
+    try { w = await api("/api/profile"); } catch (e) { return; }
+    me = w.me || me;
+    if (license && meForm.hidden) renderLicense(license);
+    $("me-edits").textContent = w.edits;
+    $("me-month").textContent = w.this_month;
+    $("me-videos").textContent = w.videos;
+    const box = $("me-recent");
+    box.innerHTML = "";
+    if (!w.recent.length) {
+      const p = document.createElement("p");
+      p.className = "hint";
+      p.textContent = "Your edits are listed here after the first one.";
+      box.append(p);
+    }
+    w.recent.forEach((e) => {
+      const row = document.createElement("div");
+      row.className = "kv";
+      const a = document.createElement("span"), b = document.createElement("b"), c = document.createElement("span");
+      b.textContent = e.name;
+      a.textContent = `${MODE_NAMES[e.mode] || "Edit"}, ${plural(e.timelines, "timeline")}`;
+      c.textContent = fmtDate(e.at);
+      row.append(b, a, c);
+      box.append(row);
+    });
+  }
+
   // ------------------------------------------------------------------
   // Pricing
   // ------------------------------------------------------------------
@@ -346,7 +539,7 @@
       if (!best || Number(p.validity_days) > best.days) best = { days: Number(p.validity_days), p, el };
     });
     pick(best.p, best.el);
-    note.textContent = data.payments_enabled ? "UPI, card or net banking. Your license key comes right after payment and by email. Paste it below."
+    note.textContent = data.payments_enabled ? "UPI, card or net banking. Your license key comes right after payment and by email. Enter it in My Profile."
       : "Online payment is opening soon. Contact us on WhatsApp to buy.";
   }
   $("btn-buy").addEventListener("click", () => buyLink && openUrl(buyLink));
@@ -369,7 +562,8 @@
     $("ai-pill-text").textContent = on ? name : "Connect your AI";
     $("set-ai-line").textContent = ai.connected ? `${ai.name} is connected. Smart AI edits with your account.`
       : on ? "Your Smart AI pack is in use. You can also connect your own AI." : "Not connected. The built-in AI makes your edits.";
-    $("btn-set-ai").textContent = ai.connected ? "Change" : "Connect";
+    $("btn-set-ai").textContent = $("me-ai-btn").textContent = ai.connected ? "Change" : "Connect";
+    $("me-ai").textContent = on ? name : "Not connected";
     $("chat-lock").hidden = on;
     $("ai-switch-text").textContent = `Smart AI · ${name}`;
     $("row-model").hidden = !ai.connected;
@@ -508,34 +702,38 @@
   // ------------------------------------------------------------------
   // AI Studio
   // ------------------------------------------------------------------
+  // key, name, detail, made by default
   const OUTPUTS = {
-    wedding: [["teaser", "Teaser, 60 seconds"], ["highlight", "Cinematic highlight, about 4 minutes"], ["full_film", "Full wedding film, in order, every camera on its own track"],
-      ["reel", "Instagram reel, 30 seconds, vertical", false]],
-    reels: [["teaser", "Instagram reel, 45 seconds"], ["highlight", "Short teaser, 30 seconds"]],
-    youtube: [["highlight", "Main edit, about 6 minutes"], ["full_film", "Vertical shorts, 60 seconds"]],
-    music_video: [["highlight", "Music video, about 3 minutes, on the beat"], ["full_film", "Mood montage, 60 seconds"]],
-    podcast: [["clean", "Clean edit without silences"], ["shorts", "3 vertical shorts of the liveliest moments"]],
-    tutorial: [["clean", "Clean edit without pauses"], ["chapters", "YouTube chapters and markers"]],
-    custom: [["highlight", "Photo ad timed to the voiceover"], ["teaser", "Short ad, 30 seconds"]],
+    wedding: [["teaser", "Teaser", "60 sec"], ["highlight", "Highlight", "4 min"], ["full_film", "Full film", "every camera"], ["reel", "Reel", "30 sec, vertical", false]],
+    event: [["highlight", "Highlight", "3 min"], ["reel", "Reel", "30 sec, vertical"], ["full_film", "Full film", "in order", false]],
+    reels: [["teaser", "Reel", "45 sec"], ["highlight", "Short reel", "30 sec"]],
+    youtube: [["highlight", "Main video", "6 min"], ["full_film", "Shorts", "60 sec, vertical"]],
+    music_video: [["highlight", "Music video", "3 min"], ["full_film", "Mood montage", "60 sec"]],
+    podcast: [["clean", "Clean edit", "no silences"], ["shorts", "3 shorts", "liveliest moments"]],
+    tutorial: [["clean", "Clean edit", "no pauses"], ["chapters", "Chapters", "for YouTube"]],
+    custom: [["highlight", "Photo ad", "length of the voice"], ["teaser", "Short ad", "30 sec"]],
   };
   const LONG_MODES = ["podcast", "tutorial"];
   let cutLevel = store.get("avf.cut") || "normal";
   let mode = START_MODE || store.get("avf.mode") || "wedding";
   let nle = "resolve";
+  let song = null, songFor = "";
   let loadedFolder = null;
   const consoleBox = $("console");
 
   function renderOutputs() {
     $("outputs").innerHTML = "";
-    OUTPUTS[mode].forEach(([key, label, on = true]) => {
+    OUTPUTS[mode].forEach(([key, label, detail, on = true]) => {
       const l = document.createElement("label");
-      l.className = "check";
+      l.className = "out";
       const cb = document.createElement("input");
       cb.type = "checkbox";
       cb.checked = on;
       cb.value = key;
-      const t = document.createElement("span");
+      const t = document.createElement("span"), d = document.createElement("small");
       t.textContent = label;
+      d.textContent = detail;
+      t.append(d);
       l.append(cb, t);
       $("outputs").appendChild(l);
     });
@@ -544,15 +742,21 @@
   function setMode(m) {
     mode = OUTPUTS[m] ? m : "wedding";
     store.set("avf.mode", mode);
-    document.querySelectorAll(".mode").forEach((b) => b.classList.toggle("active", b.dataset.mode === mode));
+    document.body.dataset.mode = mode;
+    document.querySelectorAll(".mode").forEach((b) => {
+      b.classList.toggle("active", b.dataset.mode === mode);
+      b.setAttribute("aria-pressed", b.dataset.mode === mode);
+    });
     const long = LONG_MODES.includes(mode);
     document.querySelectorAll(".short-only").forEach((el) => el.hidden = long);
     document.querySelectorAll(".long-only").forEach((el) => el.hidden = !long);
     $("lbl-folder").textContent = long ? "Recording" : mode === "custom" ? "Photos and voiceover" : "Footage";
-    $("in-audio").placeholder = mode === "custom" ? "Voiceover (optional)" : "Song (optional)";
+    $("in-audio").placeholder = mode === "custom" ? "Voiceover (optional)" : "Song or songs folder (optional)";
+    songUse();
     if (!loadedFolder) $("folder-info").textContent = "";
     $("mode-hint").textContent = {
-      wedding: "Teaser, highlight and full film. Two or three cameras are lined up by themselves.",
+      wedding: "Two or three cameras are lined up by themselves.",
+      event: "Birthday, engagement, company or school event. Strong opening, then the day in order. Several cameras are lined up by themselves.",
       reels: "Vertical, fast cuts on the beat of your song.",
       youtube: "Main edit and vertical shorts, cut on the beat. Cameras are synced by their sound.",
       music_video: "Cut on the beat. Takes shot to playback are placed by their sound.",
@@ -592,13 +796,13 @@
     syncMore();
   }
   function syncMore() {
-    const n = $("outputs").querySelectorAll("input:checked").length;
-    const parts = [`${n} timeline${n === 1 ? "" : "s"}`];
+    const parts = [];
     if (mode === "wedding" && $("chk-same-day").checked) parts.push("same-day");
     if (deliver === "both") parts.push("finished MP4");
     if (nle === "both" && dest !== "video") parts.push("all editors");
     if (LONG_MODES.includes(mode) && cutLevel === "tight") parts.push("tight cut");
     $("more-sum").textContent = parts.join(", ");
+    $("more").hidden = mode !== "wedding" && !LONG_MODES.includes(mode) && dest === "video";   // nothing left to choose
   }
   document.querySelectorAll("#dests button").forEach((b) => b.addEventListener("click", () => setDest(b.dataset.dest)));
   [["chk-also-video", "avf.alsoVideo"], ["chk-all-editors", "avf.allEditors"]].forEach(([id, key]) => $(id).addEventListener("change", () => {
@@ -629,6 +833,18 @@
     return null;
   }
 
+  // One song (for every film, or for the one film chosen) or a folder of songs
+  async function loadSong() {
+    const path = $("in-audio").value.trim();
+    songFor = "";
+    song = null;
+    if (path) {
+      try { song = await api("/api/songs", { path }); } catch (e) { song = null; }
+      if (path !== $("in-audio").value.trim()) return;
+    }
+    songUse();
+  }
+
   async function loadFolder() {
     const path = $("in-folder").value.trim();
     const info = $("folder-info");
@@ -649,6 +865,24 @@
     info.textContent = desc;
     loadedFolder = r.folder;
     return true;
+  }
+
+  function songUse() {
+    const films = [...$("outputs").querySelectorAll("input:checked")].filter((c) => !(c.value === "full_film" && (mode === "wedding" || mode === "event")));
+    const one = !!song && song.success && !song.folder && mode !== "custom" && films.length > 1;
+    if (songFor && !films.some((c) => c.value === songFor)) songFor = "";
+    const sel = $("song-for");
+    sel.innerHTML = "";
+    sel.append(new Option("every film", ""), ...films.map((c) => new Option(`only the ${c.nextSibling.firstChild.textContent.toLowerCase()}`, c.value)));
+    sel.value = songFor;
+    $("song-for-row").hidden = !one;
+    const info = $("song-info");
+    const bad = !!song && (!song.success || !song.count);
+    info.textContent = !song ? "" : !song.success ? "This song was not found." : !song.folder ? song.path.split(/[\\/]/).pop() : !song.count ? "There is no song in this folder."
+      : mode === "custom" ? "Please choose one voice file." : `${song.count} song${song.count === 1 ? "" : "s"}. The right one goes on each film.`;
+    info.className = `hint${bad ? " error" : song && song.folder ? " ok" : ""}`;
+    info.hidden = !info.textContent;
+    $("song-use").hidden = LONG_MODES.includes(mode) || info.hidden;
   }
 
   setMode(mode);
@@ -673,11 +907,33 @@
     info.textContent = "";
   });
   $("in-folder").addEventListener("keydown", (e) => { if (e.key === "Enter") loadFolder(); });
-  $("btn-browse-audio").addEventListener("click", () => browseInto($("in-audio"), "audio", "Select the song"));
+  const songMenu = $("song-menu");
+  const openSongMenu = (open) => {
+    songMenu.hidden = !open;
+    $("btn-browse-audio").setAttribute("aria-expanded", open);
+    if (open) $("btn-song-one").focus();
+  };
+  const pickSong = async (kind, prompt) => {
+    openSongMenu(false);
+    if (await browseInto($("in-audio"), kind, prompt)) loadSong();
+  };
+  $("btn-browse-audio").addEventListener("click", () => (mode === "custom" ? pickSong("audio", "Select the voiceover") : openSongMenu(songMenu.hidden)));
+  $("btn-song-one").addEventListener("click", () => pickSong("audio", "Select the song"));
+  $("btn-song-folder").addEventListener("click", () => pickSong("folder", "Select the folder with your songs"));
+  document.addEventListener("click", (e) => { if (!songMenu.hidden && !e.target.closest(".menu-wrap")) openSongMenu(false); });
+  songMenu.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") { openSongMenu(false); $("btn-browse-audio").focus(); }
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); $(document.activeElement.id === "btn-song-one" ? "btn-song-folder" : "btn-song-one").focus(); }
+  });
+  $("in-audio").addEventListener("change", loadSong);
+  $("song-for").addEventListener("change", () => { songFor = $("song-for").value; });
+  $("outputs").addEventListener("change", songUse);
   $("btn-clear-audio").addEventListener("click", () => {
     $("in-audio").value = "";
     store.set("avf.audio", "");
+    loadSong();
   });
+  loadSong();
   $("btn-browse-ref").addEventListener("click", () => browseInto($("in-ref"), "video", "Select a reference video"));
   $("btn-clear-ref").addEventListener("click", () => {
     $("in-ref").value = "";
@@ -698,7 +954,7 @@
       if (!(await loadFolder())) return;
     }
     const formats = [...$("outputs").querySelectorAll("input:checked")].map((c) => c.value);
-    if (!formats.length) return alert("Tick at least one timeline.");
+    if (!formats.length) return alert("Choose at least one thing to make under You get.");
     const audio = $("in-audio").value.trim();
     const ref = $("in-ref").value.trim();
     store.set("avf.audio", audio);
@@ -714,7 +970,7 @@
     consoleBox.innerHTML = "";
     try {
       const started = await api("/api/run-wedding", {
-        folder: loadedFolder, audio, formats, target_nle: nle, mode, ref_video: ref, deliver,
+        folder: loadedFolder, audio, audio_for: songFor, formats, target_nle: nle, mode, ref_video: ref, deliver,
         instructions: $("in-notes").value.trim(),
         tier: $("chk-ai-review").checked && !LONG_MODES.includes(mode) ? "premium" : "free",
         ai_music: !$("ai-audio").hidden && $("chk-ai-music").checked,
@@ -744,7 +1000,7 @@
         const where = { resolve: "DaVinci Resolve", premiere: "Premiere Pro", edius: "EDIUS", fcp: "Final Cut Pro", both: "all editors" }[nle];
         updateLiveProgress(100, deliver === "video"
           ? (vids.length ? `Done. ${vids.length} finished video${vids.length === 1 ? "" : "s"} in the output folder.` : "The video could not be made. Open Details to see why.")
-          : `Done. Your timelines are in ${where}.` + (vids.length ? ` ${vids.length} finished video${vids.length === 1 ? "" : "s"} too.` : ""));
+          : ((job.result || {}).next_step ? `Your timelines are ready. ${job.result.next_step}` : `Done. Your timelines are in ${where}.`) + (vids.length ? ` ${vids.length} finished video${vids.length === 1 ? "" : "s"} too.` : ""));
         if (vids.length && job.result.final_video_dir) api("/api/open-folder", { path: job.result.final_video_dir });
       }
       fetchStatus();
@@ -921,7 +1177,7 @@
     $("people-consent").addEventListener("change", async (e) => {
       const hasData = $("people-grid").children.length || $("people-ref-thumbs").children.length;
       if (!e.target.checked && hasData) {
-        if (!confirm("Anumati hatane par is project ka saara face data delete ho jayega. Continue?")) { e.target.checked = true; return; }
+        if (!confirm(say("Anumati hatane par is project ka saara face data delete ho jayega. Continue?", "This deletes all face data of this project. Continue?"))) { e.target.checked = true; return; }
         await peopleAction("/api/people/delete", {});
         e.target.checked = false;
       }
@@ -935,7 +1191,7 @@
       peopleJob("/api/people/reference", { role, path: pick.path }, `📷 Matching the ${role}'s photo with the footage…`);
     }));
     $("btn-people-delete").addEventListener("click", async () => {
-      if (!confirm("Is project ke saare chehre, photos aur naam delete kar dein?")) return;
+      if (!confirm(say("Is project ke saare chehre, photos aur naam delete kar dein?", "Delete all faces, photos and names of this project?"))) return;
       await peopleAction("/api/people/delete", {});
       $("people-consent").checked = false;
       renderPeople({ consent: false, persons: [], references: [] });
@@ -989,7 +1245,7 @@
           const vids = (job.result && job.result.final_videos) || [];
           updateLiveProgress(100, deliver === "video"
             ? (vids.length ? "Done. The new video is in the output folder." : "The video could not be made. Open Details to see why.")
-            : "Done. The new edit is in your editor." + (vids.length ? " The new video too." : ""));
+            : ((job.result || {}).next_step ? `The new edit is ready. ${job.result.next_step}` : "Done. The new edit is in your editor.") + (vids.length ? " The new video too." : ""));
           if (vids.length && job.result.final_video_dir) api("/api/open-folder", { path: job.result.final_video_dir });
         }
         loadLastPlan();
@@ -1179,7 +1435,7 @@
       if (job.status === "error") {
         const stopped = job.error === "Stopped.";
         work.end(stopped ? "Stopped" : "Ruk gaya");
-        addMsg(stopped ? "Rok diya. Jo ban chuka hai wo safe hai. Aage kya karna hai, likhiye." : job.error || "Something went wrong.", stopped ? "bot" : "err");
+        addMsg(stopped ? say("Rok diya. Jo ban chuka hai wo safe hai. Aage kya karna hai, likhiye.", "Stopped. What is finished is safe. Write what to do next.") : job.error || "Something went wrong.", stopped ? "bot" : "err");
       } else {
         work.end("Ho gaya");
         addMsg(job.result.reply, "bot");
@@ -1212,7 +1468,7 @@
     box.value = (box.value.trim() ? box.value.trim() + " " : "") + `"${r.path}" `;
     box.focus();
   }
-  $("chat-folder").addEventListener("click", () => attach("folder", "Footage ka folder chuniye"));
+  $("chat-folder").addEventListener("click", () => attach("folder", say("Footage ka folder chuniye", "Choose the footage folder")));
   $("chat-attach").addEventListener("click", () => attach("file", "Gaana, image ya reference video chuniye"));
 
   $("chat-form").addEventListener("submit", (e) => { e.preventDefault(); sendChat($("chat-text").value); });
@@ -1227,7 +1483,7 @@
   $("chat-reset").addEventListener("click", async () => {
     await api("/api/assistant/reset", {});
     chatLog.innerHTML = "";
-    addMsg("New conversation. Kya karna hai?", "bot");
+    addMsg(say("New conversation. Kya karna hai?", "New conversation. What shall we make?"), "bot");
     chatBusy(false);
   });
 
@@ -1495,6 +1751,7 @@
   setInterval(checkUpdate, 6 * 3600 * 1000);
   fetchStatus();
   fetchLicense();
+  loadWork();
   loadTools();
   loadLastPlan();
   setInterval(fetchStatus, 6000);

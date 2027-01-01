@@ -24,8 +24,9 @@ if not logger.handlers:
 
 MENU_NAME = "AI Video Flow"
 HELP_FREE = f"Timelines open by themselves. If they ever do not, click Workspace > Scripts > {MENU_NAME} in DaVinci."
-HELP_APP_STORE = ("Your DaVinci is from the Mac App Store, and macOS keeps other apps out of it. Install the free version from "
-                  "blackmagicdesign.com and timelines open by themselves. Until then use File > Import > Timeline.")
+HELP_APP_STORE = ("Your DaVinci is from the Mac App Store, and macOS keeps other apps out of it. Delete it and install DaVinci "
+                  "(free or Studio) from blackmagicdesign.com, then timelines open by themselves. Save your projects first: "
+                  "File > Export Project. Until then use File > Import > Timeline.")
 HELP_STUDIO = "Studio is fastest with Preferences > System > General > External scripting set to Local."
 
 MENU_SCRIPT = """-- AI Video Flow: opens your newest timelines. The app rewrites this file after every edit.

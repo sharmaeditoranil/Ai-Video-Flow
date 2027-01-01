@@ -1417,7 +1417,7 @@ class EdiusAdapter:
                 "message": (
                     f"{len(target_files)} EDIUS timeline(s) ready! "
                     + (f"({dongle['vendor']} detected) " if dongle["present"] else "")
-                    + "Pehle apne Dongle (ya normal EDIUS) me project open karein, phir 'Send again' dabayein "
+                    + "Pehle apne Dongle (ya normal EDIUS) me project open karein, phir 'Open again in editor' dabayein "
                     "(XML path clipboard me copy ho chuka hai)."
                 ),
             }
@@ -1540,7 +1540,7 @@ class EdiusAdapter:
         my_id = self._watch_id
         deadline = time.time() + max(float(wait_seconds), 0.0)
         result: Dict[str, Any] = {"success": True, "sent": False, "timed_out": True,
-                                  "message": "EDIUS me project nahi khula - 'Send again' dabayein jab EDIUS taiyaar ho."}
+                                  "message": "EDIUS me project nahi khula - 'Open again in editor' dabayein jab EDIUS taiyaar ho."}
         while self._system_os == "Windows" and time.time() < deadline:
             if getattr(self, "_watch_id", 0) != my_id:
                 result = {"success": True, "sent": False, "replaced": True, "message": ""}

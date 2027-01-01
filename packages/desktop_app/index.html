@@ -20,6 +20,14 @@
       <symbol id="i-ref" viewBox="0 0 24 24"><path d="M3.5 5.5h17v13h-17zM10 9.5l5 2.5-5 2.5z"/></symbol>
       <symbol id="i-clip" viewBox="0 0 24 24"><path d="M19 11.5l-7 7a4.5 4.5 0 0 1-6.5-6.5l7.5-7.5a3 3 0 0 1 4.3 4.3L10 16.2a1.5 1.5 0 0 1-2.2-2.2l6.2-6.2"/></symbol>
       <symbol id="i-film" viewBox="0 0 24 24"><path d="M5 3.5h14v17H5zM5 8h3M5 12h3M5 16h3M16 8h3M16 12h3M16 16h3M8 3.5v17M16 3.5v17"/></symbol>
+      <symbol id="i-rings" viewBox="0 0 24 24"><circle cx="8.75" cy="14.5" r="5.25"/><circle cx="15.25" cy="14.5" r="5.25"/><path d="M6.5 5.5h4.5L8.75 9.2z"/></symbol>
+      <symbol id="i-event" viewBox="0 0 24 24"><path d="M4 6h16v14H4zM4 10.5h16M8.5 3.5V8M15.5 3.5V8M12 12.6l.9 1.8 2 .3-1.45 1.4.35 2-1.8-.95-1.8.95.35-2-1.45-1.4 2-.3z"/></symbol>
+      <symbol id="i-phone" viewBox="0 0 24 24"><path d="M7 3h10v18H7zM10.5 9.5l4 2.5-4 2.5zM11 18.5h2"/></symbol>
+      <symbol id="i-play" viewBox="0 0 24 24"><path d="M3.5 5h17v11h-17zM10.5 8l4 2.5-4 2.5zM3.5 19.5h17M8 18v3"/></symbol>
+      <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3M8.5 21h7"/></symbol>
+      <symbol id="i-class" viewBox="0 0 24 24"><path d="M3.5 4.5h17v11h-17zM12 15.5v3M8 21l4-2.5 4 2.5M7 8h6M7 11.5h9"/></symbol>
+      <symbol id="i-photo" viewBox="0 0 24 24"><path d="M4 5h16v14H4zM4 16l4.5-4.5 3.5 3.5 2.5-2.5L20 17"/><circle cx="15.5" cy="9" r="1.5"/></symbol>
+      <symbol id="i-user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4.5 20.5a7.5 7.5 0 0 1 15 0"/></symbol>
       <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
     </defs>
   </svg>
@@ -30,7 +38,7 @@
         <img class="brand-logo" src="logo.png" alt="">
         <div class="brand-text">
           <div class="brand-name">AI Video Flow</div>
-          <div class="brand-sub" id="app-version">v1.1.30</div>
+          <div class="brand-sub" id="app-version">v1.1.31</div>
         </div>
       </div>
 
@@ -38,10 +46,11 @@
         <button class="nav-item active" data-tab="studio"><svg class="ico"><use href="#i-edit"/></svg><span>Edit</span></button>
         <button class="nav-item" data-tab="assistant"><svg class="ico"><use href="#i-chat"/></svg><span>AI Chat</span></button>
         <button class="nav-item" data-tab="plan"><svg class="ico"><use href="#i-plan"/></svg><span>Plan</span></button>
+        <button class="nav-item" data-tab="profile"><svg class="ico"><use href="#i-user"/></svg><span>My Profile</span></button>
         <button class="nav-item" data-tab="settings"><svg class="ico"><use href="#i-gear"/></svg><span>Settings</span></button>
       </nav>
 
-      <button class="side-profile" data-goto="plan" title="Plan and license">
+      <button class="side-profile" data-goto="profile" title="My Profile">
         <span class="avatar" id="chip-avatar">A</span>
         <span class="chip-text"><b id="chip-name">Free plan</b><small id="chip-credits"></small></span>
       </button>
@@ -67,6 +76,12 @@
         <button class="icon-btn" id="update-close" aria-label="Hide"><svg class="ico"><use href="#i-x"/></svg></button>
       </div>
 
+      <div class="update-bar plan-bar" id="plan-bar" hidden>
+        <span id="plan-bar-text"></span>
+        <button class="btn btn-primary btn-sm" data-goto="plan">Renew</button>
+        <button class="icon-btn" id="plan-bar-close" aria-label="Hide"><svg class="ico"><use href="#i-x"/></svg></button>
+      </div>
+
       <div class="content">
         <!-- EDIT -->
         <section class="pane active" id="pane-studio">
@@ -75,13 +90,18 @@
               <div class="block">
                 <h2>What are you making?</h2>
                 <div class="modes" id="modes">
-                  <button class="mode active" data-mode="wedding">Wedding film</button>
-                  <button class="mode" data-mode="reels">Reels</button>
-                  <button class="mode" data-mode="youtube">YouTube</button>
-                  <button class="mode" data-mode="music_video">Music video</button>
-                  <button class="mode" data-mode="podcast">Podcast</button>
-                  <button class="mode" data-mode="tutorial">Class / tutorial</button>
-                  <button class="mode" data-mode="custom">Photo ad</button>
+                  <button class="mode" data-mode="wedding" aria-pressed="false"><svg class="ico"><use href="#i-rings"/></svg><b>Wedding film</b><small>Teaser, highlight, full film</small></button>
+                  <button class="mode" data-mode="event" aria-pressed="false"><svg class="ico"><use href="#i-event"/></svg><b>Event film</b><small>Birthday, company, party</small></button>
+                  <button class="mode" data-mode="reels" aria-pressed="false"><svg class="ico"><use href="#i-phone"/></svg><b>Reels</b><small>Vertical, cut on the beat</small></button>
+                  <button class="mode" data-mode="youtube" aria-pressed="false"><svg class="ico"><use href="#i-play"/></svg><b>YouTube</b><small>Main video and shorts</small></button>
+                  <button class="mode" data-mode="music_video" aria-pressed="false"><svg class="ico"><use href="#i-song"/></svg><b>Music video</b><small>Takes matched to the song</small></button>
+                  <button class="mode" data-mode="podcast" aria-pressed="false"><svg class="ico"><use href="#i-mic"/></svg><b>Podcast</b><small>Silences out, clips ready</small></button>
+                  <button class="mode" data-mode="tutorial" aria-pressed="false"><svg class="ico"><use href="#i-class"/></svg><b>Class / tutorial</b><small>Pauses out, chapters in</small></button>
+                  <button class="mode" data-mode="custom" aria-pressed="false"><svg class="ico"><use href="#i-photo"/></svg><b>Photo ad</b><small>Photos moving with a voice</small></button>
+                </div>
+                <div class="gets">
+                  <span class="gets-label" id="gets-label">You get</span>
+                  <div class="outputs" id="outputs" role="group" aria-labelledby="gets-label"></div>
                 </div>
                 <p class="hint" id="mode-hint"></p>
               </div>
@@ -98,9 +118,15 @@
                 <div class="pick-pair short-only">
                   <div class="pick">
                     <svg class="ico"><use href="#i-song"/></svg>
-                    <input id="in-audio" type="text" placeholder="Song (optional)" spellcheck="false" aria-label="Song">
+                    <input id="in-audio" type="text" placeholder="Song or songs folder (optional)" spellcheck="false" aria-label="Song or folder of songs">
                     <button class="icon-btn" id="btn-clear-audio" title="Remove"><svg class="ico"><use href="#i-x"/></svg></button>
-                    <button class="btn btn-sm" id="btn-browse-audio">Choose</button>
+                    <div class="menu-wrap">
+                      <button class="btn btn-sm" id="btn-browse-audio" aria-haspopup="menu" aria-expanded="false" aria-controls="song-menu">Choose</button>
+                      <div class="menu" id="song-menu" role="menu" hidden>
+                        <button type="button" role="menuitem" id="btn-song-one"><svg class="ico"><use href="#i-song"/></svg><span>One song</span></button>
+                        <button type="button" role="menuitem" id="btn-song-folder"><svg class="ico"><use href="#i-folder"/></svg><span>Folder of songs<small>The right one goes on each film</small></span></button>
+                      </div>
+                    </div>
                   </div>
                   <div class="pick">
                     <svg class="ico"><use href="#i-ref"/></svg>
@@ -108,6 +134,10 @@
                     <button class="icon-btn" id="btn-clear-ref" title="Remove"><svg class="ico"><use href="#i-x"/></svg></button>
                     <button class="btn btn-sm" id="btn-browse-ref">Choose</button>
                   </div>
+                </div>
+                <div class="song-use short-only" id="song-use" hidden>
+                  <span class="hint" id="song-info"></span>
+                  <label id="song-for-row" hidden>Use this song for <select id="song-for" aria-label="Use this song for"></select></label>
                 </div>
               </div>
 
@@ -130,7 +160,7 @@
                     <input type="checkbox" id="chk-ai-review"><span class="switch-ui"></span>
                   </label>
                 </div>
-                <textarea id="in-notes" rows="3" placeholder="Hindi, Hinglish ya English me likhiye. Jaise: Bride entry aur varmala ko sabse pehle rakho, warm royal look, gaane ke drop par slow motion"></textarea>
+                <textarea id="in-notes" data-en="Write it in your own words. For example: start with the entrance and the first dance, warm film look, slow motion on the drop of the song" rows="3" placeholder="Hindi, Hinglish ya English me likhiye. Jaise: Bride entry aur varmala ko sabse pehle rakho, warm royal look, gaane ke drop par slow motion"></textarea>
                 <div class="ai-offer" id="ai-offer" hidden>
                   <span>The built-in AI will make this edit. Connect your Claude, ChatGPT or Antigravity and Smart AI watches the footage and edits like a senior editor.</span>
                   <button class="btn btn-sm" type="button" data-open-ai>Connect your AI</button>
@@ -145,10 +175,6 @@
               <details class="block more" id="more">
                 <summary><span>More options</span><span class="more-sum" id="more-sum"></span></summary>
                 <div class="more-body">
-                  <div>
-                    <h3>Timelines to make</h3>
-                    <div class="checks" id="outputs"></div>
-                  </div>
                   <div class="checks">
                     <label class="check" id="same-day-row"><input type="checkbox" id="chk-same-day"><span><b>Same-day mode</b> for the reception: quick analysis, plus a 2 to 3 minute same-day edit</span></label>
                     <label class="check" id="row-also-video"><input type="checkbox" id="chk-also-video"><span>Also make a finished MP4</span></label>
@@ -198,7 +224,7 @@
                 <h2>Change something</h2>
                 <p class="hint" id="reedit-status">Last edit: <b id="reedit-project-name">—</b></p>
                 <select id="reedit-timeline-select" aria-label="Timeline"><option value="all">All timelines</option></select>
-                <textarea id="in-reedit-prompt" rows="2" placeholder="Jaise: Teaser 30 second ka karo, bride entry pehle lao"></textarea>
+                <textarea id="in-reedit-prompt" data-en="For example: make the teaser 30 seconds and bring the entrance first" rows="2" placeholder="Jaise: Teaser 30 second ka karo, bride entry pehle lao"></textarea>
                 <div class="pick">
                   <svg class="ico"><use href="#i-ref"/></svg>
                   <input id="in-reedit-ref" type="text" placeholder="Style video (optional)" spellcheck="false" aria-label="Reference video or link">
@@ -210,7 +236,7 @@
 
               <details class="panel" id="people-card" hidden>
                 <summary><span>Bride, groom and family</span><span class="more-sum" id="people-status"></span></summary>
-                <label class="check"><input type="checkbox" id="people-consent"><span>Dulha-dulhan ke shots ko pehli jagah do. Chehre sirf isi computer par pehchane jaate hain.</span></label>
+                <label class="check"><input type="checkbox" id="people-consent"><span data-en="Put the couple first. Faces are recognised only on this computer.">Dulha-dulhan ke shots ko pehli jagah do. Chehre sirf isi computer par pehchane jaate hain.</span></label>
                 <div class="people-tools" id="people-tools" hidden>
                   <div class="row-actions">
                     <button type="button" class="btn btn-sm" id="btn-people-ref-bride" data-role="bride" title="Optional: a clear photo makes the match exact">Bride photo</button>
@@ -222,19 +248,6 @@
                   <button type="button" class="link" id="btn-people-delete">Delete face data</button>
                 </div>
               </details>
-
-              <div class="panel" id="ad-edit" hidden>
-                <div class="block-head">
-                  <h2>Photo ad <span class="opt" id="ad-version">v1</span></h2>
-                  <div class="row-actions">
-                    <button class="btn btn-sm" id="btn-ad-play">Play</button>
-                    <button class="btn btn-sm" id="btn-ad-folder">Folder</button>
-                  </div>
-                </div>
-                <textarea id="ad-request" rows="2" placeholder="Kya badalna hai? Jaise: End me JOIN NOW button aur price ₹21 dikhao"></textarea>
-                <button class="btn btn-block" id="btn-ad-apply">Change the ad</button>
-                <div class="hint" id="ad-history"></div>
-              </div>
             </div>
           </div>
         </section>
@@ -248,17 +261,17 @@
               <button class="btn btn-primary" type="button" data-open-ai>Connect your AI</button>
             </div>
             <div class="chat-log" id="chat-log">
-              <div class="msg bot">Namaste! Footage ka folder chuniye aur likhiye kya banana hai. Hindi, Hinglish ya English, jaise aap bolte hain.</div>
+              <div class="msg bot" data-en="Hello! Choose your footage folder and write what you want to make, in your own words.">Namaste! Footage ka folder chuniye aur likhiye kya banana hai. Hindi, Hinglish ya English, jaise aap bolte hain.</div>
             </div>
             <div class="chips" id="chips">
-              <button class="chip" type="button">Is footage ka 60 second ka cinematic teaser banao, cuts beat par</button>
-              <button class="chip" type="button">Highlight me emotional shots drop par rakho, slow motion ke saath</button>
-              <button class="chip" type="button">Shuru me dulha dulhan ke naam ka title banao</button>
+              <button class="chip" type="button" data-en="Make a 60 second cinematic teaser from this footage, cut on the beat">Is footage ka 60 second ka cinematic teaser banao, cuts beat par</button>
+              <button class="chip" type="button" data-en="Put the emotional shots on the drop, in slow motion">Highlight me emotional shots drop par rakho, slow motion ke saath</button>
+              <button class="chip" type="button" data-en="Open with a title that shows the couple&#39;s names">Shuru me dulha dulhan ke naam ka title banao</button>
             </div>
             <form class="chat-input" id="chat-form">
               <button class="icon-btn" type="button" id="chat-folder" title="Choose a footage folder" aria-label="Choose a footage folder"><svg class="ico"><use href="#i-folder"/></svg></button>
               <button class="icon-btn" type="button" id="chat-attach" title="Attach a song, image or reference video" aria-label="Attach a song, image or reference video"><svg class="ico"><use href="#i-clip"/></svg></button>
-              <textarea id="chat-text" rows="1" placeholder="Kya karna hai, likhiye" aria-label="Message"></textarea>
+              <textarea id="chat-text" data-en="Write what you want" rows="1" placeholder="Kya karna hai, likhiye" aria-label="Message"></textarea>
               <button class="link" type="button" id="chat-reset">New chat</button>
               <button class="btn btn-primary" type="submit" id="chat-send">Send</button>
               <button class="btn" type="button" id="chat-stop" hidden>Stop</button>
@@ -293,19 +306,94 @@
             </div>
           </div>
 
+          <p class="hint plan-key">Already have a license key? <button class="link" type="button" data-goto="profile">Enter it in My Profile</button></p>
+        </section>
+
+        <!-- MY PROFILE -->
+        <section class="pane narrow" id="pane-profile">
+          <div class="panel me">
+            <div class="me-who">
+              <span class="avatar avatar-lg" id="me-avatar">A</span>
+              <div class="me-text">
+                <h2 id="me-name">Free plan</h2>
+                <p class="hint" id="me-mail"></p>
+                <div class="me-row"><span class="tag" id="me-tag">Free</span><button class="link" id="btn-me-edit" type="button" aria-expanded="false" aria-controls="me-form">Edit profile</button></div>
+              </div>
+            </div>
+            <div class="me-left">
+              <b id="me-days">—</b>
+              <span class="hint" id="me-days-label"></span>
+            </div>
+            <form class="me-form" id="me-form" hidden novalidate>
+              <div class="me-photo">
+                <button class="btn btn-sm" id="btn-me-photo" type="button">Choose photo or logo</button>
+                <button class="link" id="btn-me-photo-x" type="button" hidden>Remove</button>
+                <input type="file" id="in-me-photo" accept="image/png,image/jpeg" hidden>
+              </div>
+              <label>Your name<input type="text" name="name" maxlength="60" autocomplete="name"></label>
+              <label>Studio or company<input type="text" name="studio" maxlength="80" autocomplete="organization"></label>
+              <label>Email<input type="text" inputmode="email" name="email" maxlength="120" autocomplete="email"></label>
+              <label>Mobile number<input type="text" inputmode="tel" name="phone" maxlength="20" autocomplete="tel"></label>
+              <label>City<input type="text" name="city" maxlength="60" autocomplete="address-level2"></label>
+              <p class="hint error" id="me-form-error" role="alert" hidden></p>
+              <p class="hint" id="me-form-note">Kept on this computer only.</p>
+              <div class="row-actions">
+                <button class="btn btn-primary btn-sm" type="submit">Save</button>
+                <button class="btn btn-sm" id="btn-me-cancel" type="button">Cancel</button>
+              </div>
+            </form>
+            <div class="me-track" id="me-track" hidden><div class="bar" id="me-bar"></div></div>
+            <div class="me-foot">
+              <span class="hint" id="me-until"></span>
+              <div class="row-actions">
+                <button class="btn btn-sm" id="btn-refresh-lic">Check again</button>
+                <button class="btn btn-sm btn-primary" id="btn-me-plan" data-goto="plan">Get a plan</button>
+              </div>
+            </div>
+          </div>
+
           <div class="panel">
-            <h2>License</h2>
+            <h2>License key</h2>
             <div class="hint error" id="lic-error" hidden></div>
-            <div class="pick">
+            <div class="key-row" id="key-row" hidden>
+              <code id="key-text"></code>
+              <button class="btn btn-sm" id="btn-key-show" type="button">Show</button>
+              <button class="btn btn-sm" id="btn-key-copy" type="button">Copy</button>
+            </div>
+            <div class="pick" id="key-form">
               <input id="lic-key" type="text" placeholder="AVF-XXXXX-XXXXX-XXXXX-XXXXX" spellcheck="false" autocomplete="off" aria-label="License key">
               <button class="btn btn-primary" id="btn-activate">Activate</button>
             </div>
+            <div class="kv"><span>Plan</span><b id="me-plan">Free plan</b></div>
+            <div class="kv" id="row-lic-mail" hidden><span>Bought with</span><b id="lic-mail"></b></div>
             <div class="kv"><span>Valid until</span><b id="lic-expiry">—</b></div>
             <div class="kv" id="row-credits" hidden><span>Smart AI pack weddings left</span><b id="lic-credits">—</b></div>
+            <div class="kv" id="row-phone" hidden><span>Phone app</span><b>Included. Use the same email and mobile number</b></div>
             <div class="kv"><span>Computer ID</span><b><code id="lic-machine">…</code> <button class="link" id="btn-copy-machine">Copy</button></b></div>
-            <div class="row-actions">
-              <button class="btn btn-sm" id="btn-refresh-lic">Check again</button>
+            <div class="row-actions" id="key-tools" hidden>
+              <button class="btn btn-sm" id="btn-key-change" type="button">Use another key</button>
               <button class="btn btn-sm btn-danger" id="btn-remove-lic">Remove from this computer</button>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="block-head"><h2>Your work on this computer</h2><button class="btn btn-sm" id="btn-me-output" type="button">Output folder</button></div>
+            <dl class="nums">
+              <div><dt>Edits made</dt><dd id="me-edits">0</dd></div>
+              <div><dt>This month</dt><dd id="me-month">0</dd></div>
+              <div><dt>Finished videos</dt><dd id="me-videos">0</dd></div>
+            </dl>
+            <div class="recent" id="me-recent"></div>
+          </div>
+
+          <div class="panel">
+            <h2>App</h2>
+            <div class="kv"><span>Version</span><b id="me-version">—</b></div>
+            <div class="kv"><span>Your AI</span><b><span id="me-ai">Not connected</span> <button class="link" type="button" data-open-ai id="me-ai-btn">Connect</button></b></div>
+            <div class="row-actions">
+              <button class="btn btn-sm" type="button" data-url="https://aivideoflow.in/contact.html">Help and contact</button>
+              <button class="btn btn-sm" type="button" data-url="https://aivideoflow.in/terms.html">Terms</button>
+              <button class="btn btn-sm" type="button" data-url="https://aivideoflow.in/privacy.html">Privacy</button>
             </div>
           </div>
         </section>
@@ -327,7 +415,10 @@
             <div class="kv" id="row-edius"><span>EDIUS</span><b id="set-edius">—</b></div>
             <div class="kv" id="row-fcp" hidden><span>Final Cut Pro</span><b id="set-fcp">—</b></div>
             <p class="hint" id="set-resolve-help"></p>
-            <button class="btn btn-sm" id="btn-test-resolve">Test DaVinci connection</button>
+            <div class="row-actions">
+              <button class="btn btn-sm btn-primary" id="btn-get-resolve" type="button" data-url="https://www.blackmagicdesign.com/products/davinciresolve" hidden>Get DaVinci that connects</button>
+              <button class="btn btn-sm" id="btn-test-resolve">Test DaVinci connection</button>
+            </div>
           </div>
 
           <div class="panel">

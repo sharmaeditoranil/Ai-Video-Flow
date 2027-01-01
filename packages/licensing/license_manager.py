@@ -59,7 +59,7 @@ def _urlopen(url_or_req, timeout=20):
                 pass
         raise
 
-APP_VERSION = "1.1.30"
+APP_VERSION = "1.1.31"
 SERVER_URL = os.environ.get("AVF_SERVER_URL", "https://license.aivideoflow.in/index.php").rstrip("/")
 RELEASES_PAGE = "https://github.com/sharmaeditoranil/Ai-Video-Flow/releases/latest"
 RELEASES_API = "https://api.github.com/repos/sharmaeditoranil/Ai-Video-Flow/releases/latest"
@@ -108,6 +108,7 @@ class LicenseManager:
         self._license_key = ""
         self._claims: Optional[Dict[str, Any]] = None
         self._last_error = ""
+        self._ended: Dict[str, Any] = {}     # the plan the server just ended; only shown in My Profile, never counts as valid
         os.makedirs(_CONFIG_DIR, exist_ok=True)
         self._load()
 
@@ -181,7 +182,7 @@ class LicenseManager:
     # ---------------- public API ----------------
     def get_status(self) -> Dict[str, Any]:
         with self._lock:
-            c = self._claims or {}
+            c = self._claims or (self._ended if self._ended.get("license_key") == self._license_key else {})
             valid = self._claims_valid()
             plan_type = c.get("plan_type", "free")
             unlimited = plan_type == "unlimited"
@@ -237,6 +238,7 @@ class LicenseManager:
                 return {"success": True, "status": self.get_status()}
             if status in (403, 404) and data.get("_from_server"):
                 # Revoked, expired or moved to another computer: drop the cached token now
+                self._ended = self._claims or self._ended
                 self._claims = None
             self._last_error = data.get("error", "")
         return {"success": False, "error": self._last_error}
